@@ -98,6 +98,7 @@
     <Compile Include="..\ProxiFyre.Configuration\ServiceInstallLocationPolicy.cs">
       <Link>EngineServiceInstallLocationPolicy.cs</Link>
     </Compile>
+    <Compile Include="DohDnsRelay.cs" />
     <Compile Include="NativeDependencyLoader.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

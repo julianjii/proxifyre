@@ -189,6 +189,16 @@ namespace ProxiFyre.Configuration
         [JsonProperty("serverOverride")]
         public string ServerOverride { get; set; }
 
+        /// <summary>
+        /// Optional DNS-over-HTTPS endpoint URL (for example
+        /// <c>https://cloudflare-dns.com/dns-query</c>) used in Proxy mode. ProxiFyre then
+        /// forwards each conventional DNS query to this DoH endpoint over HTTPS through the
+        /// selected SOCKS5 proxy instead of querying a UDP/TCP DNS server. Mutually exclusive
+        /// with <see cref="ServerOverride"/>.
+        /// </summary>
+        [JsonProperty("dohUrl", NullValueHandling = NullValueHandling.Ignore)]
+        public string DohUrl { get; set; }
+
         [JsonExtensionData]
         public IDictionary<string, JToken> ExtensionData { get; set; }
     }

@@ -372,6 +372,22 @@ namespace Socksifier
         bool SetDnsRouting(DnsRoutingModeEnum mode, IntPtr proxy, String^ serverOverride);
 
         /// <summary>
+        /// Configures direct DNS-over-HTTPS routing through listeners owned by the managed DoH
+        /// relay. The relay sends each DNS query directly to the configured DoH endpoint over
+        /// HTTPS (no SOCKS5 proxy), while the router redirects port-53 UDP/TCP traffic to the
+        /// supplied local listener ports.
+        /// </summary>
+        /// <param name="mode">Direct or Proxy (ignored; DoH applies in either mode).</param>
+        /// <param name="proxy">Ignored (pass -1).</param>
+        /// <param name="udpPortV4">Local IPv4 UDP listener port of the DoH relay.</param>
+        /// <param name="udpPortV6">Local IPv6 UDP listener port of the DoH relay, or 0 when IPv6 is unavailable.</param>
+        /// <param name="tcpPortV4">Local IPv4 TCP listener port of the DoH relay.</param>
+        /// <param name="tcpPortV6">Local IPv6 TCP listener port of the DoH relay, or 0 when IPv6 is unavailable.</param>
+        /// <returns>True when the configuration was applied as requested.</returns>
+        bool SetDnsRoutingDoh(DnsRoutingModeEnum mode, IntPtr proxy,
+            Int32 udpPortV4, Int32 udpPortV6, Int32 tcpPortV4, Int32 tcpPortV6);
+
+        /// <summary>
         /// Gets or sets the interval (in milliseconds) for log event notifications.
         /// </summary>
         property Int32 LogEventInterval

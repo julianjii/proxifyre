@@ -415,6 +415,30 @@ bool socksify_unmanaged::set_dns_routing(const dns_routing_mode_mx mode, const L
 }
 
 /**
+ * @brief Configures direct DNS-over-HTTPS routing through managed relay listeners.
+ *        proxy_id is accepted for API compatibility and ignored: the managed relay
+ *        connects directly to the DoH endpoint without a SOCKS5 proxy.
+ */
+bool socksify_unmanaged::set_dns_routing_doh(const dns_routing_mode_mx mode, const LONG_PTR proxy_id,
+    const std::uint16_t udp_port_v4, const std::uint16_t udp_port_v6,
+    const std::uint16_t tcp_port_v4, const std::uint16_t tcp_port_v6) const
+{
+    proxy::socks_local_router::dns_routing_settings settings;
+    settings.mode = mode == dns_routing_mode_mx::proxy
+        ? proxy::dns_routing_mode::proxy
+        : proxy::dns_routing_mode::direct;
+    if (proxy_id >= 0)
+        settings.proxy_id = static_cast<size_t>(proxy_id);
+    settings.doh_enabled = true;
+    settings.doh_ports.udp_v4 = udp_port_v4;
+    settings.doh_ports.udp_v6 = udp_port_v6;
+    settings.doh_ports.tcp_v4 = tcp_port_v4;
+    settings.doh_ports.tcp_v6 = tcp_port_v6;
+
+    return proxy_->set_dns_routing(settings);
+}
+
+/**
  * @brief Sets the maximum number of log entries to keep.
  * @param log_limit The new log limit.
  */

@@ -36,6 +36,11 @@ namespace ProxiFyre
         private Socksifier.Socksifier _socksify;
 
         /// <summary>
+        /// Managed DoH relay active when DNS Proxy mode uses dns.dohUrl; otherwise null.
+        /// </summary>
+        private DohDnsRelay _dohRelay;
+
+        /// <summary>
         /// When true, traffic whose owning process cannot be resolved is deliberately
         /// kept direct instead of being eligible for a catch-all proxy rule.
         /// </summary>
@@ -219,6 +224,8 @@ namespace ProxiFyre
                                "to keep DNS inside the DNS proxy cannot be installed; the engine log above has the cause.";
                 }
                 LoggerInstance.Error(message);
+                _dohRelay?.Dispose();
+                _dohRelay = null;
                 throw new InvalidOperationException(message);
             }
 
@@ -235,12 +242,22 @@ namespace ProxiFyre
         /// </summary>
         private void ConfigureDnsRouting(ProxiFyreConfiguration settings, IntPtr[] proxyHandles)
         {
+            var dns = settings.Dns;
+
+            // A configured DoH URL takes precedence over Direct/Proxy mode and never uses a
+            // SOCKS5 proxy: every port-53 DNS query is sent directly to the DoH endpoint.
+            if (dns != null && !string.IsNullOrWhiteSpace(dns.DohUrl))
+            {
+                ConfigureDohDnsRouting(dns);
+                return;
+            }
+
             // Validation rejects an unknown mode, but never let one fall back to Direct here:
             // a typo in "Proxy" must not silently send DNS around the proxy.
             DnsRoutingMode mode;
-            if (!DnsConfiguration.TryGetMode(settings.Dns == null ? null : settings.Dns.Mode, out mode))
+            if (!DnsConfiguration.TryGetMode(dns == null ? null : dns.Mode, out mode))
             {
-                var message = $"DNS routing: the DNS mode '{settings.Dns.Mode}' is not recognized; use Direct or Proxy. " +
+                var message = $"DNS routing: the DNS mode '{dns.Mode}' is not recognized; use Direct or Proxy. " +
                               "ProxiFyre will not start with an unknown DNS mode.";
                 LoggerInstance.Error(message);
                 throw new InvalidOperationException(message);
@@ -255,7 +272,6 @@ namespace ProxiFyre
                 return;
             }
 
-            var dns = settings.Dns;
             var ruleIndex = DnsConfiguration.FindProxyRuleIndex(settings.Proxies, dns.ProxyId);
             var handle = ruleIndex >= 0 && ruleIndex < proxyHandles.Length ? proxyHandles[ruleIndex] : new IntPtr(-1);
             var proxyUnavailable = handle.ToInt64() == -1;
@@ -266,16 +282,16 @@ namespace ProxiFyre
                     $"DNS routing: the selected DNS proxy '{dns.ProxyId}' is not available because its SOCKS5 proxy could not be created. " +
                     "ALL DNS QUERIES ARE BLOCKED until the service is restarted after the cause is fixed; DNS is not sent " +
                     "directly or through another proxy. See the preceding errors for why the proxy could not be created.");
+                // Put the engine into Proxy mode without a usable proxy so all DNS stays blocked.
+                _socksify.SetDnsRouting(DnsRoutingModeEnum.Proxy, handle, null);
+                return;
             }
 
             if (!_socksify.SetDnsRouting(DnsRoutingModeEnum.Proxy, handle, dns.ServerOverride))
             {
-                if (!proxyUnavailable)
-                {
-                    LoggerInstance.Error(
-                        "DNS routing: the engine rejected the Proxy mode configuration. ALL DNS QUERIES ARE BLOCKED until the " +
-                        "configuration is corrected and the service is restarted. See the preceding engine log entries for the reason.");
-                }
+                LoggerInstance.Error(
+                    "DNS routing: the engine rejected the Proxy mode configuration. ALL DNS QUERIES ARE BLOCKED until the " +
+                    "configuration is corrected and the service is restarted. See the preceding engine log entries for the reason.");
                 return;
             }
 
@@ -286,6 +302,64 @@ namespace ProxiFyre
                     : dns.ServerOverride;
                 LoggerInstance.Info(
                     $"DNS routing: Proxy via '{dns.ProxyId}' ({settings.Proxies[ruleIndex].Socks5ProxyEndpoint}), upstream DNS: {serverOverride}.");
+            }
+        }
+
+        /// <summary>
+        /// Starts the managed direct DoH relay (with in-memory cache) and points the native DNS
+        /// redirect at its local listener ports. Any failure leaves the engine in fail-closed
+        /// Proxy mode with no usable DNS proxy, so DNS is blocked rather than leaking directly.
+        /// </summary>
+        private void ConfigureDohDnsRouting(DnsSettings dns)
+        {
+            DohEndpoint endpoint;
+            DohUrlParseError parseError;
+            if (!DnsConfiguration.TryParseDohUrl(dns.DohUrl, out endpoint, out parseError))
+            {
+                LoggerInstance.Error(
+                    $"DNS routing: the DoH URL '{dns.DohUrl}' is invalid. ALL DNS QUERIES ARE BLOCKED until the configuration " +
+                    "is corrected and the service is restarted.");
+                _socksify.SetDnsRouting(DnsRoutingModeEnum.Proxy, new IntPtr(-1), null);
+                return;
+            }
+
+            DohDnsRelay relay = null;
+            try
+            {
+                relay = new DohDnsRelay(endpoint);
+                relay.Start();
+
+                if (!_socksify.SetDnsRoutingDoh(
+                        DnsRoutingModeEnum.Proxy,
+                        new IntPtr(-1),
+                        relay.UdpPortV4,
+                        relay.UdpPortV6,
+                        relay.TcpPortV4,
+                        relay.TcpPortV6))
+                {
+                    LoggerInstance.Error(
+                        "DNS routing: the engine rejected the DoH configuration. ALL DNS QUERIES ARE BLOCKED until " +
+                        "the configuration is corrected and the service is restarted. See the preceding engine log entries for the reason.");
+                    relay.Dispose();
+                    return;
+                }
+
+                _dohRelay = relay;
+                if (_logLevel >= LogLevel.Info)
+                {
+                    LoggerInstance.Info(
+                        $"DNS routing: DoH direct (no proxy) to {endpoint}, with in-memory DNS cache.");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (relay != null)
+                    relay.Dispose();
+                LoggerInstance.Error(
+                    ex,
+                    $"DNS routing: failed to start the DoH relay for '{dns.DohUrl}'. ALL DNS QUERIES ARE BLOCKED until the " +
+                    "configuration or network environment is fixed and the service is restarted.");
+                _socksify.SetDnsRouting(DnsRoutingModeEnum.Proxy, new IntPtr(-1), null);
             }
         }
 
@@ -452,8 +526,11 @@ namespace ProxiFyre
         /// </summary>
         public void Stop()
         {
-            // Dispose of the Socksifier before exiting
+            // Stop the native engine first so no new port-53 packets are redirected to the
+            // managed DoH listeners, then dispose the relay.
             _socksify?.Dispose();
+            _dohRelay?.Dispose();
+            _dohRelay = null;
             if (_logLevel >= LogLevel.Info)
                 LoggerInstance.Info("ProxiFyre Service has stopped.");
             LogManager.Shutdown();

@@ -193,7 +193,7 @@ namespace ProxiFyre.Configuration
 
                 foreach (var setting in settings.Properties())
                 {
-                    var known = new[] { "mode", "proxyId", "serverOverride" }.FirstOrDefault(
+                    var known = new[] { "mode", "proxyId", "serverOverride", "dohUrl" }.FirstOrDefault(
                         name => string.Equals(name, setting.Name, StringComparison.OrdinalIgnoreCase));
                     if (known != null && (setting.Value.Type == JTokenType.Object || setting.Value.Type == JTokenType.Array))
                     {

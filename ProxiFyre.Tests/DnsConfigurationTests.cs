@@ -363,6 +363,8 @@ namespace ProxiFyre.Tests
         [TestCase("{ \"dns\": { \"proxyId\": [1] } }", "'dns.proxyId'")]
         [TestCase("{ \"dns\": { \"Mode\": {} } }", "'dns.Mode'")]
         [TestCase("{ \"dns\": { \"serverOverride\": { \"a\": 1 } } }", "'dns.serverOverride'")]
+        [TestCase("{ \"dns\": { \"dohUrl\": { \"a\": 1 } } }", "'dns.dohUrl'")]
+        [TestCase("{ \"dns\": { \"dohUrl\": [\"https://cloudflare-dns.com/dns-query\"] } }", "'dns.dohUrl'")]
         public void MalformedDnsSettingsAreReportedByName(string json, string name)
         {
             var exception = Assert.Throws<ConfigurationFormatException>(() => _serializer.Deserialize(json));
@@ -640,6 +642,149 @@ namespace ProxiFyre.Tests
             var result = _validator.Validate(configuration);
             Assert.That(result.HasErrors, Is.False, "Proxy-only settings are not validated against rules in Direct mode.");
             Assert.That(result.Warnings.Any(issue => issue.Code == "DNS_SERVER_OVERRIDE_IGNORED"), Is.True);
+        }
+
+        [Test]
+        public void DohUrlRoundTripsAndIsTrimmedByNormalization()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Dns.DohUrl = "  https://cloudflare-dns.com/dns-query  ";
+
+            var normalized = _normalizer.Normalize(configuration);
+            var json = _serializer.Serialize(normalized);
+            var copy = _serializer.Deserialize(json);
+
+            Assert.That(normalized.Dns.DohUrl, Is.EqualTo("https://cloudflare-dns.com/dns-query"));
+            Assert.That(copy.Dns.DohUrl, Is.EqualTo("https://cloudflare-dns.com/dns-query"));
+            Assert.That(JObject.Parse(json)["dns"]["dohUrl"].Value<string>(), Is.EqualTo("https://cloudflare-dns.com/dns-query"));
+        }
+
+        [Test]
+        public void BlankDohUrlIsOmittedOnSave()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Dns.DohUrl = "   ";
+
+            var normalized = _normalizer.Normalize(configuration);
+
+            Assert.That(normalized.Dns.DohUrl, Is.Null);
+            Assert.That(JObject.Parse(_serializer.Serialize(normalized))["dns"].SelectToken("dohUrl"), Is.Null);
+        }
+
+        [TestCase("https://cloudflare-dns.com/dns-query", "cloudflare-dns.com", 443, "/dns-query", false, false)]
+        [TestCase("HTTPS://Cloudflare-DNS.com:8443/custom/path?x=1", "cloudflare-dns.com", 8443, "/custom/path?x=1", false, false)]
+        [TestCase("https://1.1.1.1/dns-query", "1.1.1.1", 443, "/dns-query", true, false)]
+        [TestCase("https://[2606:4700:4700::1111]:443/dns-query", "2606:4700:4700::1111", 443, "/dns-query", true, true)]
+        public void ValidDohUrlsAreParsedWithoutResolving(
+            string value, string host, int port, string path, bool ipLiteral, bool ipv6)
+        {
+            DohEndpoint parsed;
+            DohUrlParseError error;
+
+            Assert.That(DnsConfiguration.TryParseDohUrl(value, out parsed, out error), Is.True);
+            Assert.That(error, Is.EqualTo(DohUrlParseError.None));
+            Assert.That(parsed.Host, Is.EqualTo(host));
+            Assert.That(parsed.Port, Is.EqualTo(port));
+            Assert.That(parsed.PathAndQuery, Is.EqualTo(path));
+            Assert.That(parsed.IsIpLiteral, Is.EqualTo(ipLiteral));
+            Assert.That(parsed.IsIpv6, Is.EqualTo(ipv6));
+        }
+
+        [TestCase(null, DohUrlParseError.Missing)]
+        [TestCase("", DohUrlParseError.Missing)]
+        [TestCase("   ", DohUrlParseError.Missing)]
+        [TestCase("http://cloudflare-dns.com/dns-query", DohUrlParseError.InvalidScheme)]
+        [TestCase("cloudflare-dns.com/dns-query", DohUrlParseError.InvalidScheme)]
+        [TestCase("https://user:pass@cloudflare-dns.com/dns-query", DohUrlParseError.UserInfoNotAllowed)]
+        [TestCase("https://cloudflare-dns.com/dns-query#fragment", DohUrlParseError.FragmentNotAllowed)]
+        [TestCase("https:///dns-query", DohUrlParseError.InvalidHost)]
+        [TestCase("https://cloudflare-dns.com:0/dns-query", DohUrlParseError.InvalidPort)]
+        [TestCase("https://cloudflare-dns.com:70000/dns-query", DohUrlParseError.InvalidPort)]
+        [TestCase("https://cloudflare-dns.com:abc/dns-query", DohUrlParseError.InvalidPort)]
+        [TestCase("https://[::1/dns-query", DohUrlParseError.InvalidHost)]
+        [TestCase("https://::1/dns-query", DohUrlParseError.InvalidHost)]
+        [TestCase("https://bad_host.example/dns-query", DohUrlParseError.InvalidHost)]
+        [TestCase("https://cloudflare-dns.com/dns query", DohUrlParseError.InvalidPath)]
+        [TestCase("https://0.0.0.0/dns-query", DohUrlParseError.UnusableAddress)]
+        [TestCase("https://224.0.0.251/dns-query", DohUrlParseError.UnusableAddress)]
+        [TestCase("https://[::ffff:1.1.1.1]/dns-query", DohUrlParseError.UnusableAddress)]
+        public void InvalidDohUrlsAreRejected(string value, DohUrlParseError expected)
+        {
+            DohEndpoint parsed;
+            DohUrlParseError error;
+
+            Assert.That(DnsConfiguration.TryParseDohUrl(value, out parsed, out error), Is.False);
+            Assert.That(error, Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void DohWorksInDirectModeWithoutAnyProxy()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[1].SupportedProtocols = new List<string> { "UDP" };
+            configuration.Dns.Mode = "Direct";
+            configuration.Dns.ProxyId = null;
+            configuration.Dns.DohUrl = "https://cloudflare-dns.com/dns-query";
+
+            var result = _validator.Validate(configuration);
+
+            Assert.That(result.HasErrors, Is.False);
+            Assert.That(result.Warnings.Any(issue => issue.Code == "DNS_PROXY_FAMILY_BLOCKED" ||
+                                                     issue.Code == "DNS_SERVER_OVERRIDE_IGNORED"), Is.False);
+        }
+
+        [Test]
+        public void DohWorksInProxyModeAndDoesNotRequireProxyId()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[1].SupportedProtocols = new List<string> { "UDP" };
+            configuration.Proxies[1].SupportedAddressFamilies = new List<string> { "IPv4" };
+            configuration.Dns.Mode = "Proxy";
+            configuration.Dns.ProxyId = null;
+            configuration.Dns.DohUrl = "https://cloudflare-dns.com/dns-query";
+
+            var result = _validator.Validate(configuration);
+
+            Assert.That(result.HasErrors, Is.False);
+            Assert.That(result.Warnings.Any(issue => issue.Code == "DNS_PROXY_FAMILY_BLOCKED" ||
+                                                     issue.Code == "DNS_DOH_URL_IGNORED"), Is.False);
+            Assert.That(DnsConfiguration.GetReferencedProxyId(configuration.Dns), Is.Null);
+        }
+
+        [Test]
+        public void DohIgnoresAMissingProxyIdInProxyMode()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Dns.Mode = "Proxy";
+            configuration.Dns.ProxyId = "does-not-exist";
+            configuration.Dns.DohUrl = "https://cloudflare-dns.com/dns-query";
+
+            var result = _validator.Validate(configuration);
+
+            Assert.That(result.HasErrors, Is.False);
+        }
+
+        [Test]
+        public void DohConflictsWithServerOverride()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Dns.Mode = "Direct";
+            configuration.Dns.DohUrl = "https://cloudflare-dns.com/dns-query";
+            configuration.Dns.ServerOverride = "1.1.1.1";
+
+            HasError(_validator.Validate(configuration), "DNS_DOH_CONFLICTS_WITH_SERVER_OVERRIDE", "dns.dohUrl");
+        }
+
+        [TestCase("https://user@cloudflare-dns.com/dns-query")]
+        [TestCase("http://cloudflare-dns.com/dns-query")]
+        [TestCase("https://cloudflare-dns.com:0/dns-query")]
+        public void InvalidDohUrlIsAnErrorInAnyMode(string value)
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Dns.Mode = "Direct";
+            configuration.Dns.DohUrl = value;
+
+            HasError(_validator.Validate(configuration), "DNS_DOH_URL_INVALID", "dns.dohUrl");
         }
 
         // ---------------------------------------------------------------- normalization

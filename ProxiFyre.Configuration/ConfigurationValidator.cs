@@ -2161,6 +2161,32 @@ namespace ProxiFyre.Configuration
                 return;
             }
 
+            if (!string.IsNullOrWhiteSpace(dns.DohUrl))
+            {
+                // A DoH URL works in either mode and never uses a SOCKS5 proxy: port-53 DNS is
+                // redirected to the managed relay, which connects directly to the DoH endpoint.
+                if (!string.IsNullOrWhiteSpace(dns.ServerOverride))
+                {
+                    issues.Add(Error(
+                        "DNS_DOH_CONFLICTS_WITH_SERVER_OVERRIDE",
+                        "dns.dohUrl and dns.serverOverride cannot both be set. Clear one of them: a DoH URL is already the " +
+                        "upstream resolver, and serverOverride applies only to plain UDP/TCP DNS.",
+                        "dns.dohUrl"));
+                    return;
+                }
+
+                DohEndpoint dohEndpoint;
+                DohUrlParseError dohError;
+                if (!DnsConfiguration.TryParseDohUrl(dns.DohUrl, out dohEndpoint, out dohError))
+                {
+                    issues.Add(Error(
+                        "DNS_DOH_URL_INVALID",
+                        DescribeDohUrlError(dohError),
+                        "dns.dohUrl"));
+                }
+                return;
+            }
+
             if (mode == DnsRoutingMode.Direct)
             {
                 if (!string.IsNullOrWhiteSpace(dns.ServerOverride))
@@ -2279,6 +2305,30 @@ namespace ProxiFyre.Configuration
                     "The DNS proxy (rule " + (ruleIndex + 1) + ") does not accept " + unsupported + " destinations, so DNS queries " +
                     "addressed to " + unsupported + " servers are blocked rather than sent directly.",
                     "dns.proxyId"));
+            }
+        }
+
+        private static string DescribeDohUrlError(DohUrlParseError error)
+        {
+            switch (error)
+            {
+                case DohUrlParseError.InvalidScheme:
+                    return "The DoH URL must start with https://, for example https://cloudflare-dns.com/dns-query.";
+                case DohUrlParseError.UserInfoNotAllowed:
+                    return "The DoH URL must not contain user information (user@host).";
+                case DohUrlParseError.InvalidPort:
+                    return "The DoH URL port must be an integer from 1 to 65535.";
+                case DohUrlParseError.InvalidPath:
+                    return "The DoH URL path and query must not contain whitespace or control characters.";
+                case DohUrlParseError.FragmentNotAllowed:
+                    return "The DoH URL must not contain a fragment (#...).";
+                case DohUrlParseError.UnusableAddress:
+                    return "The DoH URL host must be a unicast address (not unspecified, broadcast, multicast, or IPv4-mapped).";
+                case DohUrlParseError.Missing:
+                case DohUrlParseError.InvalidHost:
+                default:
+                    return "The DoH URL must be a complete HTTPS URL with a valid host name or IP literal, " +
+                           "for example https://cloudflare-dns.com/dns-query.";
             }
         }
 

@@ -482,3 +482,39 @@ bool Socksifier::Socksifier::SetDnsRouting(const DnsRoutingModeEnum mode, IntPtr
     return unmanaged_ptr_->set_dns_routing(mode_mx, static_cast<LONG_PTR>(proxy.ToInt32()), server_override_mx);
 #endif //_WIN64
 }
+
+/// <summary>
+/// Configures direct DNS-over-HTTPS routing through managed relay listeners. No SOCKS5 proxy
+/// is used; the proxy handle is accepted for compatibility and ignored.
+/// </summary>
+/// <param name="mode">Direct or Proxy (ignored: DoH applies in either mode).</param>
+/// <param name="proxy">Ignored (pass -1).</param>
+/// <param name="udpPortV4">Local IPv4 UDP listener port.</param>
+/// <param name="udpPortV6">Local IPv6 UDP listener port.</param>
+/// <param name="tcpPortV4">Local IPv4 TCP listener port.</param>
+/// <param name="tcpPortV6">Local IPv6 TCP listener port.</param>
+/// <returns>True when the configuration was applied as requested, otherwise false.</returns>
+bool Socksifier::Socksifier::SetDnsRoutingDoh(const DnsRoutingModeEnum mode, IntPtr proxy,
+    const Int32 udpPortV4, const Int32 udpPortV6, const Int32 tcpPortV4, const Int32 tcpPortV6)
+{
+    if (!unmanaged_ptr_)
+        return false;
+    if (udpPortV4 <= 0 || udpPortV4 > 65535 || tcpPortV4 <= 0 || tcpPortV4 > 65535 ||
+        udpPortV6 < 0 || udpPortV6 > 65535 || tcpPortV6 < 0 || tcpPortV6 > 65535 ||
+        (udpPortV6 == 0) != (tcpPortV6 == 0))
+        return false;
+
+    const auto mode_mx = mode == DnsRoutingModeEnum::Proxy
+        ? dns_routing_mode_mx::proxy
+        : dns_routing_mode_mx::direct;
+
+#if _WIN64
+    return unmanaged_ptr_->set_dns_routing_doh(mode_mx, static_cast<LONG_PTR>(proxy.ToInt64()),
+        static_cast<std::uint16_t>(udpPortV4), static_cast<std::uint16_t>(udpPortV6),
+        static_cast<std::uint16_t>(tcpPortV4), static_cast<std::uint16_t>(tcpPortV6));
+#else
+    return unmanaged_ptr_->set_dns_routing_doh(mode_mx, static_cast<LONG_PTR>(proxy.ToInt32()),
+        static_cast<std::uint16_t>(udpPortV4), static_cast<std::uint16_t>(udpPortV6),
+        static_cast<std::uint16_t>(tcpPortV4), static_cast<std::uint16_t>(tcpPortV6));
+#endif //_WIN64
+}

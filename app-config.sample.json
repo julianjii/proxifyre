@@ -20,6 +20,7 @@
     "dns": {
         "mode": "Direct",
         "proxyId": "primary",
-        "serverOverride": null
+        "serverOverride": null,
+        "dohUrl": null
     }
 }

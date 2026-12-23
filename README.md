@@ -91,13 +91,16 @@ The GUI edits `app-config.json` beside `ProxiFyre.exe`. A minimal configuration 
 - **Child processes:** Set `"includeChildren": true` on a rule to route processes started by its matched applications (up to 256 levels deep) through the same proxy; available since 2.10.0. An exclusion also stops inheritance at the excluded process. See [child processes](docs/configuration.md#child-processes).
 - **Address families:** Unsupported destination address families are blocked rather than allowed to leak directly.
 
-DNS (UDP/TCP port 53) bypasses the proxies by default. To prevent DNS leaks, give a rule an `id` and add a global DNS policy that sends all DNS through that proxy, optionally to a resolver the proxy can reach:
+DNS (UDP/TCP port 53) bypasses the proxies by default. To prevent DNS leaks, give a rule an `id` and add a global DNS policy that sends all DNS through that proxy, optionally to a resolver the proxy can reach or to a DNS-over-HTTPS endpoint:
 
 ```json
 "dns": { "mode": "Proxy", "proxyId": "office", "serverOverride": "1.1.1.1" }
 ```
+```json
+"dns": { "mode": "Proxy", "proxyId": "office", "dohUrl": "https://cloudflare-dns.com/dns-query" }
+```
 
-In `Proxy` mode DNS is not sent directly: if the selected proxy cannot carry a query, the query is dropped. UDP DNS shares one SOCKS5 association per address family. The few exceptions, such as later fragments and other packets that cannot be classified as DNS, are listed under [DNS routing limitations](docs/configuration.md#limitations).
+With `dohUrl`, ProxiFyre forwards conventional port-53 queries directly to that DoH URL over HTTPS without using any SOCKS5 proxy (`proxyId` is not needed, `serverOverride` must be empty), keeps a TTL-aware in-memory answer cache, and presents answers as from the original DNS server. This works in either `mode` and takes precedence over `mode`. In `Proxy` mode without DoH, DNS is not sent directly: if the selected proxy cannot carry a query, the query is dropped. UDP DNS shares one SOCKS5 association per address family in plain mode; DoH uses persistent direct HTTPS connections. The few exceptions, such as later fragments and other packets that cannot be classified as DNS, are listed under [DNS routing limitations](docs/configuration.md#limitations).
 
 > [!IMPORTANT]
 > **Upgrade note — DNS over TCP port 53.** In the default `Direct` DNS mode, which also applies to existing configurations without a `dns` section, DNS over TCP port 53 now always bypasses the proxies, as DNS over UDP port 53 already did. Rules that previously carried TCP port 53 through a proxy, for example a catch-all rule, no longer do so. To route DNS through a proxy, use DNS `Proxy` mode.
@@ -127,7 +130,7 @@ Set `socks5Transport` to `"TLS"` to protect the SOCKS5 TCP connection and UDP `A
 - The SOCKS5 server endpoint must be reachable over IPv4: use an IPv4 literal or a hostname with an A record. Destination traffic may still be IPv4, IPv6, or both.
 - IPv6 proxying requires working IPv6 connectivity on the client and a SOCKS5 server that accepts IPv6 targets (`ATYP=4`). ProxiFyre redirects packets the application emits; it does not create IPv6 connectivity.
 - Fragmented IPv6 datagrams are passed through directly to avoid corrupting partial packets. Applications that emit oversized fragmented UDP datagrams can therefore bypass the proxy. Two kinds of first fragment are dropped instead: one addressed to port 53 in DNS `Proxy` mode, and one sent by a local proxy listener.
-- DNS routing covers conventional DNS on port 53 only. DNS over HTTPS/TLS/QUIC used internally by applications, mDNS, LLMNR, and loopback resolvers are not affected, and answers already in the Windows DNS cache are reused.
+- DNS routing covers conventional DNS on port 53 only. A configured `dohUrl` changes ProxiFyre's upstream transport to direct HTTPS with an in-memory cache, but DNS over HTTPS/TLS/QUIC used internally by applications, mDNS, LLMNR, and loopback resolvers are not affected, and answers already in the Windows DNS cache are reused.
 - SOCKS5 usernames and passwords are stored in plaintext in `app-config.json`, although the GUI masks and redacts them from its diagnostics.
 - The MSI creates program-specific inbound TCP and UDP firewall rules for `ProxiFyre.exe` because redirect listener ports are allocated dynamically.
 

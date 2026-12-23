@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 /**
  * @brief Forward declaration for a platform-specific mutex implementation.
  */
@@ -149,6 +151,21 @@ public:
      */
     [[nodiscard]] bool set_dns_routing(dns_routing_mode_mx mode, LONG_PTR proxy_id,
         const std::string& server_override) const;
+
+    /**
+     * @brief Configures direct DNS-over-HTTPS routing through managed relay listeners.
+     *        No SOCKS5 proxy is used; proxy_id is accepted for compatibility and ignored.
+     * @param mode The DNS routing mode.
+     * @param proxy_id Ignored (use -1).
+     * @param udp_port_v4 Local IPv4 UDP listener port of the DoH relay.
+     * @param udp_port_v6 Local IPv6 UDP listener port of the DoH relay (0 when unavailable).
+     * @param tcp_port_v4 Local IPv4 TCP listener port of the DoH relay.
+     * @param tcp_port_v6 Local IPv6 TCP listener port of the DoH relay (0 when unavailable).
+     * @return True when the configuration was applied as requested.
+     */
+    [[nodiscard]] bool set_dns_routing_doh(dns_routing_mode_mx mode, LONG_PTR proxy_id,
+        std::uint16_t udp_port_v4, std::uint16_t udp_port_v6,
+        std::uint16_t tcp_port_v4, std::uint16_t tcp_port_v6) const;
 
     /**
      * @brief Sets the maximum number of log entries to keep.

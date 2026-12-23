@@ -265,16 +265,17 @@ The optional `dns` object controls conventional DNS: UDP and TCP traffic to dest
 
 | Property | Description |
 | --- | --- |
-| `mode` | `Direct` (default when `dns` or `mode` is omitted) or `Proxy`, case-insensitive. |
-| `proxyId` | Required in `Proxy` mode: the `id` of the proxy rule whose SOCKS5 proxy carries DNS. That rule must support both `TCP` and `UDP` (omitting `supportedProtocols` means both). |
-| `serverOverride` | Optional, `Proxy` mode only: an IPv4 or IPv6 literal with an optional port that the SOCKS5 proxy queries instead of the server Windows addressed, for example `1.1.1.1`, `1.1.1.1:53`, `2606:4700:4700::1111`, or `[2606:4700:4700::1111]:53`. Host names are rejected so the override never needs DNS itself. |
+| `mode` | `Direct` (default when `dns` or `mode` is omitted) or `Proxy`, case-insensitive. A configured `dohUrl` works in either mode and takes precedence over `mode`. |
+| `proxyId` | Required in `Proxy` mode when no `dohUrl` is configured: the `id` of the proxy rule whose SOCKS5 proxy carries DNS. That rule must support both `TCP` and `UDP` (omitting `supportedProtocols` means both). Not used when `dohUrl` is set. |
+| `serverOverride` | Optional, `Proxy` mode only and without a DoH URL: an IPv4 or IPv6 literal with an optional port that the SOCKS5 proxy queries instead of the server Windows addressed, for example `1.1.1.1`, `1.1.1.1:53`, `2606:4700:4700::1111`, or `[2606:4700:4700::1111]:53`. Host names are rejected so the override never needs DNS itself. |
+| `dohUrl` | Optional in any mode: a complete HTTPS DNS-over-HTTPS endpoint URL such as `https://cloudflare-dns.com/dns-query`. When set, all conventional port-53 DNS is sent directly to that DoH endpoint over HTTPS (no SOCKS5 proxy is used) and cached in memory. Mutually exclusive with `serverOverride`. |
 
 Configurations written before DNS routing existed load and save unchanged. The exceptions are configurations that already contained a rule property named `id` or a top-level property named `dns`. Earlier releases preserved and ignored both; they are now interpreted:
 
 - A rule `id` that is invalid or duplicated, including one written as a JSON object or array, is only a warning unless DNS `Proxy` mode refers to it, so such a configuration still starts; the GUI removes it on the next save unless `dns.proxyId` names it. An empty `id` means no id. A number or `true`/`false` is read as text the way .NET formats it, for example `1.0` as `1` and `true` as `True`.
-- A `dns` value must be an object (or `null`, which means `Direct`), and its `mode`, `proxyId`, and `serverOverride` must not be objects or arrays. Anything else, such as `"dns": "8.8.8.8"`, is a configuration error that names the property, and the service does not start until it is removed or replaced with a DNS policy object.
+- A `dns` value must be an object (or `null`, which means `Direct`), and its `mode`, `proxyId`, `serverOverride`, and `dohUrl` must not be objects or arrays. Anything else, such as `"dns": "8.8.8.8"`, is a configuration error that names the property, and the service does not start until it is removed or replaced with a DNS policy object.
 - A rule with two `id` keys that differ only in case (`id` and `ID`), or two top-level `dns` keys, is a configuration error that names them, because reading one would discard the other.
-- A `dns` object is validated like a new one: a `mode` other than `Direct` or `Proxy` (`DNS_MODE_UNKNOWN`), or `Proxy` mode whose `proxyId` is missing or names no rule (`DNS_PROXY_ID_MISSING`, `DNS_PROXY_NOT_FOUND`), also stops the service.
+- A `dns` object is validated like a new one: a `mode` other than `Direct` or `Proxy` (`DNS_MODE_UNKNOWN`), or `Proxy` mode without a `dohUrl` whose `proxyId` is missing or names no rule (`DNS_PROXY_ID_MISSING`, `DNS_PROXY_NOT_FOUND`), also stops the service. A valid `dohUrl` does not require `proxyId` in any mode.
 
 ### Direct mode
 
@@ -289,6 +290,17 @@ All captured UDP and TCP DNS is sent through the selected proxy. The selected ru
 - **UDP** goes through one SOCKS5 control connection and one `UDP ASSOCIATE` per address family, shared by every query (see [Shared UDP association](#shared-udp-association)).
 - **TCP** goes through a SOCKS5 `CONNECT` per connection, the same path as application TCP traffic.
 
+### DoH mode (`dohUrl`)
+
+When `dohUrl` is set, it works independently of `mode` and never uses any SOCKS5 proxy: ProxiFyre redirects all conventional port-53 UDP/TCP DNS to a managed DoH relay that connects **directly** to the DoH endpoint and sends each DNS message with an RFC 8484 HTTPS `POST` (`application/dns-message`) over persistent TLS connections. `proxyId` is not required or used (even in `mode: "Proxy"`), the selected proxy's protocol or address-family settings do not matter, and `serverOverride` cannot be combined with `dohUrl` (`DNS_DOH_CONFLICTS_WITH_SERVER_OVERRIDE`).
+
+- **Address resolution:** the DoH host name is resolved once at service startup, before the port-53 redirect is active, so resolving it cannot recurse into ProxiFyre's own DNS relay. All resolved IPv4/IPv6 addresses are used for connection attempts; restart the service if the server's IP addresses change.
+- **TLS:** the DoH server certificate and host name are validated normally against the URL host. IPv6 listener pairs are optional; if IPv6 listeners cannot be opened, IPv4 DNS over DoH still works and IPv6 DNS stays blocked.
+- **Replies:** an answer is presented to the application as coming from the server it queried. Large UDP answers are truncated with TC just like the plain DNS path, so Windows retries over TCP; IP fragments follow the same DNS policy.
+- **Cache:** answers are cached in memory with their DNS TTLs (minimum of the non-OPT record TTLs, capped at 24 hours; negative answers use the SOA TTL/MINIMUM). Only non-truncated `NOERROR`/`NXDOMAIN` responses with a positive TTL are cached. Cached responses have their TTLs reduced by the entry's age on each hit, and their DNS message ID is restored to the client's ID. The cache holds up to 4,096 entries, drops expired entries / evicts when full, and is cleared when the service stops or restarts. TCP and UDP queries share the same cache. Cache hits do not send any network request.
+- **URL syntax:** `dohUrl` must be an absolute `https://` URL with a domain name, IPv4 literal, or bracketed IPv6 literal host and an optional port (default 443). User info and fragments are rejected; invalid URLs are reported as `DNS_DOH_URL_INVALID`.
+- **Failures:** if the DoH relay cannot start (for example the DoH host name cannot be resolved) or the engine rejects its listener ports, all DNS is blocked until the service is restarted; queries are never sent directly to the original DNS servers as a fallback. If a DoH request fails at runtime, that query is dropped and the failure is logged (at most once per minute).
+
 ProxiFyre never falls back to sending DNS directly. The DNS policy itself drops a query when:
 
 - the selected proxy could not be created at startup, or the configuration is rejected by the engine;
@@ -301,11 +313,11 @@ ProxiFyre never falls back to sending DNS directly. The DNS policy itself drops 
 
 For these drops the engine logs one warning per cause, address family, and transport, followed by a count of dropped packets at most every five seconds.
 
-A query can also fail after it has been redirected to the DNS proxy's local listener: the SOCKS5 connection, authentication, TLS handshake, or `UDP ASSOCIATE` fails, or the proxy disconnects. The query is then not sent directly either. For TCP these failures are reported by the local proxy server in the same way as for application traffic; for UDP, see [Shared UDP association](#shared-udp-association).
+A query can also fail after it has been redirected to the DNS proxy's local listener: the SOCKS5 connection, authentication, TLS handshake, or `UDP ASSOCIATE` fails, or the proxy disconnects (with `dohUrl`, the direct DoH HTTPS connection or request fails). The query is then not sent to the original DNS servers directly either. For plain UDP, see [Shared UDP association](#shared-udp-association); for DoH, see [DoH mode](#doh-mode-dohurl).
 
 Whether name resolution still succeeds after a drop depends on Windows: it retries, and may try its other configured DNS servers, but ProxiFyre does not control that.
 
-Windows retries a failed query and, for UDP answers marked truncated, retries over TCP; both go through the same proxy. ProxiFyre does not inspect payloads to decide what is DNS: only destination port 53 is classified.
+Windows retries a failed query and, for UDP answers marked truncated, retries over TCP; both go through the same proxy in plain DNS mode (and directly to the DoH endpoint when `dohUrl` is set). ProxiFyre does not inspect payloads to decide what is DNS: only destination port 53 is classified.
 
 An answer can arrive after the application has closed its socket, for example the answer to a query Windows had already retransmitted. Windows then reports the datagram with an ICMP "port unreachable" error addressed to the DNS server the application queried, and that error quotes the answer. Because the answer came from the DNS proxy and not from that server, ProxiFyre drops outbound ICMP and ICMPv6 errors that quote a packet sent from port 53 in `Proxy` mode, so the answer does not leave the computer in clear. Other ICMP traffic, such as `ping`, is passed. The first such drop after the service starts is logged at `Info` and later ones are counted at `Debug`. The same protection applies to application UDP that a rule proxies, in either mode; see [Local listener replies and TCP close handling](#local-listener-replies-and-tcp-close-handling).
 
@@ -356,6 +368,12 @@ Proxy with an IPv4 override for a configuration that uses a router-provided reso
 "dns": { "mode": "Proxy", "proxyId": "office", "serverOverride": "1.1.1.1" }
 ```
 
+DNS over HTTPS direct, without any proxy (works with `mode` omitted, `Direct`, or `Proxy`; `proxyId` is not needed):
+
+```json
+"dns": { "dohUrl": "https://cloudflare-dns.com/dns-query" }
+```
+
 ### Recursion and ProxiFyre's own traffic
 
 SOCKS5 endpoint host names are resolved once while the configuration is loaded, before packet filtering starts, so that lookup is never captured. ProxiFyre's own traffic to a configured SOCKS5 server is never redirected into the DNS proxy, even if it is addressed to port 53, while queries from any other process to a host that is both a SOCKS5 server and a resolver follow the DNS policy like any other query, including `serverOverride`:
@@ -369,8 +387,8 @@ The sender is taken from ProxiFyre's cached copy of the Windows connection table
 
 ### Limitations
 
-- Only conventional DNS on port 53 is affected. DNS over HTTPS, DNS over TLS, DNS over QUIC, mDNS (5353), and LLMNR (5355) are outside the scope of this feature; applications that resolve names internally over encrypted transports (for example browsers with secure DNS enabled) are routed according to their ordinary application rules.
-- ProxiFyre does not change Windows DNS adapter settings, does not disable or reconfigure the DNS Client service, and does not run its own resolver or cache. Answers already cached by Windows before the service started or before `Proxy` mode was enabled are still served from that cache; run `ipconfig /flushdns` after switching modes for an immediate effect.
+- Only conventional DNS on port 53 is affected. A configured `dohUrl` changes the transport ProxiFyre uses upstream (HTTPS directly to the DoH endpoint), but DNS over HTTPS, DNS over TLS, DNS over QUIC, mDNS (5353), and LLMNR (5355) sent by applications themselves remain outside the scope of this feature; applications that resolve names internally over encrypted transports (for example browsers with secure DNS enabled) are routed according to their ordinary application rules.
+- ProxiFyre does not change Windows DNS adapter settings, does not disable or reconfigure the DNS Client service, and does not run its own resolver in Direct/Proxy mode; only the DoH relay keeps an in-memory answer cache. Answers already cached by Windows before the service started or before a DNS mode was enabled are still served from that cache; run `ipconfig /flushdns` after switching modes for an immediate effect.
 - Only traffic visible to the Windows Packet Filter layer is captured. Loopback and local resolvers (for example a resolver on `127.0.0.1` or `::1`, or a resolver inside a local VM or container reached through a virtual adapter that is not filtered) are not routed, and their own upstream queries are subject to the same policy only if they leave through a filtered adapter.
 - All UDP DNS of one address family leaves the SOCKS5 server's relay from the same source port, so the per-query source port randomization Windows applies does not extend beyond the proxy. Between the SOCKS5 server and the DNS server, forged answers are guarded against by the random 16-bit message ID ProxiFyre assigns (and by the relay, if it accepts answers only from the servers it was asked to reach).
 - Queries in flight when the shared UDP association is reopened are lost; Windows retries them.

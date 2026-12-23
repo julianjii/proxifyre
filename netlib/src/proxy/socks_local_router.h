@@ -94,6 +94,21 @@ namespace proxy
             /// "1.1.1.1:53", "2606:4700:4700::1111", "[2606:4700:4700::1111]:53"). Empty keeps
             /// the original destination. Host names are rejected to avoid recursive resolution.
             std::string server_override;
+
+            /// Local listener ports of the managed DNS-over-HTTPS relay. When doh_enabled is
+            /// set, the router redirects port-53 UDP/TCP traffic to these listeners instead of
+            /// owning SOCKS-based DNS relays; the managed relay sends the DNS messages directly
+            /// to the configured DoH URL over HTTPS (no SOCKS5 proxy) and caches answers.
+            struct doh_relay_ports
+            {
+                uint16_t udp_v4{};
+                uint16_t udp_v6{};
+                uint16_t tcp_v4{};
+                uint16_t tcp_v6{};
+            };
+
+            bool doh_enabled{ false };
+            doh_relay_ports doh_ports{};
         };
 
     private:
@@ -278,6 +293,8 @@ namespace proxy
         std::optional<size_t> dns_proxy_id_;
         std::optional<net::ip_endpoint<net::ip_address_v4>> dns_server_override_v4_;
         std::optional<net::ip_endpoint<net::ip_address_v6>> dns_server_override_v6_;
+        bool dns_doh_enabled_{ false };
+        dns_routing_settings::doh_relay_ports dns_doh_ports_{};
 
         /**
          * @brief Set once any SOCKS5 server has returned a UDP relay endpoint on port 53, before
@@ -2047,6 +2064,10 @@ namespace proxy
          * query is dropped and never sent direct. Port-53 traffic takes precedence over LAN
          * bypass in this mode.
          *
+         * When settings.doh_enabled is set, both modes are overridden: captured port-53 traffic
+         * is redirected to the managed direct DoH relay listener ports, and no SOCKS5 proxy is
+         * required or used.
+         *
          * An invalid configuration is rejected with a logged reason, and the router is left in
          * Proxy mode with no usable proxy so DNS is blocked rather than leaked.
          *
@@ -2069,6 +2090,37 @@ namespace proxy
             dns_proxy_id_.reset();
             dns_server_override_v4_.reset();
             dns_server_override_v6_.reset();
+            dns_doh_enabled_ = false;
+            dns_doh_ports_ = {};
+
+            const auto reject = [this](const std::string& reason)
+            {
+                NETLIB_LOG(log_level::error,
+                    "DNS routing: configuration rejected: {} All DNS queries will be blocked "
+                    "instead of being sent directly.", reason);
+                return false;
+            };
+
+            if (settings.doh_enabled)
+            {
+                // DoH is answered directly by the managed relay, without any SOCKS5 proxy.
+                // Capture mode (dns_mode_ == proxy) is still used so the native filter redirects
+                // all port-53 traffic to the relay listeners and fails closed on rejection.
+                dns_mode_ = dns_routing_mode::proxy;
+                if (!settings.server_override.empty())
+                    return reject("dns.serverOverride cannot be combined with a DoH URL.");
+                if (settings.doh_ports.udp_v4 == 0 || settings.doh_ports.tcp_v4 == 0 ||
+                    ((settings.doh_ports.udp_v6 == 0) != (settings.doh_ports.tcp_v6 == 0)))
+                    return reject("the DoH relay listener ports are incomplete.");
+                dns_doh_enabled_ = true;
+                dns_doh_ports_ = settings.doh_ports;
+
+                NETLIB_LOG(log_level::info,
+                    "DNS routing: DoH direct (no SOCKS5 proxy); relay listeners UDP {} (v4) / {} (v6), TCP {} (v4) / {} (v6).",
+                    dns_doh_ports_.udp_v4, dns_doh_ports_.udp_v6,
+                    dns_doh_ports_.tcp_v4, dns_doh_ports_.tcp_v6);
+                return true;
+            }
 
             if (settings.mode == dns_routing_mode::direct)
             {
@@ -2078,14 +2130,6 @@ namespace proxy
 
             // From here on dns_proxy_id_ stays empty (fail closed: all DNS is dropped) unless the
             // whole configuration is valid.
-            const auto reject = [this](const std::string& reason)
-            {
-                NETLIB_LOG(log_level::error,
-                    "DNS routing: Proxy mode configuration rejected: {} All DNS queries will be blocked "
-                    "instead of being sent directly.", reason);
-                return false;
-            };
-
             if (!settings.proxy_id)
                 return reject("no SOCKS5 proxy is available for DNS (the selected proxy was not created).");
 
@@ -2094,7 +2138,9 @@ namespace proxy
                 return reject("proxy index " + std::to_string(proxy_id) + " does not refer to a configured proxy.");
 
             if (proxy_protocols_[proxy_id] != supported_protocols::both)
+            {
                 return reject("the selected proxy must support both TCP and UDP (DNS uses UDP and falls back to TCP).");
+            }
 
             const auto families = proxy_id < proxy_address_families_.size()
                 ? proxy_address_families_[proxy_id]
@@ -2530,6 +2576,9 @@ namespace proxy
             // Locks the proxy servers list for reading.
             std::shared_lock lock(lock_);
 
+            if (dns_doh_enabled_ && dns_doh_ports_.tcp_v4 == port)
+                return true;
+
             // Checks each proxy server to see if the given port number is being used.
             // Returns true if any server is using the port, false otherwise.
             return std::ranges::any_of(std::as_const(proxy_servers_), [port](auto& proxy)
@@ -2552,6 +2601,9 @@ namespace proxy
 
             // Checks each proxy server, and the DNS relay, to see if the given port number is
             // being used. Returns true if any of them is using the port, false otherwise.
+            if (dns_doh_enabled_ && dns_doh_ports_.udp_v4 == port)
+                return true;
+
             if (dns_udp_relay_v4_ && dns_udp_relay_v4_->listener_port() == port)
                 return true;
 
@@ -2571,6 +2623,9 @@ namespace proxy
         {
             std::shared_lock lock(lock_);
 
+            if (dns_doh_enabled_ && dns_doh_ports_.tcp_v6 == port)
+                return true;
+
             return std::ranges::any_of(std::as_const(proxy_servers_v6_), [port](auto& proxy)
             {
                 if (proxy.first && proxy.first->proxy_port() == port)
@@ -2586,6 +2641,9 @@ namespace proxy
         bool is_udp_proxy_port_v6(const uint16_t port)
         {
             std::shared_lock lock(lock_);
+
+            if (dns_doh_enabled_ && dns_doh_ports_.udp_v6 == port)
+                return true;
 
             if (dns_udp_relay_v6_ && dns_udp_relay_v6_->listener_port() == port)
                 return true;
@@ -2609,6 +2667,24 @@ namespace proxy
         template <typename AddrT, dns_transport Transport>
         std::optional<uint16_t> dns_listener_port_locked() const
         {
+            if (dns_doh_enabled_)
+            {
+                // The managed DoH relay owns the listeners; the router only redirects packets
+                // to the ports the relay reported. No SOCKS5 proxy is required for DoH.
+                uint16_t port;
+                if constexpr (Transport == dns_transport::udp)
+                {
+                    if (dns_udp_relays_stopping_)
+                        return std::nullopt;
+                    port = std::is_same_v<AddrT, net::ip_address_v4> ? dns_doh_ports_.udp_v4 : dns_doh_ports_.udp_v6;
+                }
+                else
+                {
+                    port = std::is_same_v<AddrT, net::ip_address_v4> ? dns_doh_ports_.tcp_v4 : dns_doh_ports_.tcp_v6;
+                }
+                return port != 0 ? std::optional<uint16_t>{ port } : std::nullopt;
+            }
+
             if (!dns_proxy_id_)
                 return std::nullopt;
 
@@ -2862,16 +2938,30 @@ namespace proxy
                 if (dns_mode_ == dns_routing_mode::direct)
                     return { decide_dns_route(dns_mode_, destination_port, dns_upstream_guard::apply_policy, {}), std::nullopt };
 
-                target.selected = dns_proxy_id_.has_value() && *dns_proxy_id_ < proxy_protocols_.size();
-                if (target.selected)
+                if (dns_doh_enabled_)
                 {
-                    const auto id = *dns_proxy_id_;
-                    target.transport_supported = Transport == dns_transport::tcp
-                        ? protocol_supports_tcp(proxy_protocols_[id])
-                        : protocol_supports_udp(proxy_protocols_[id]);
-                    target.family_supported = id >= proxy_address_families_.size() ||
-                        (v4 ? family_supports_ipv4(proxy_address_families_[id]) : family_supports_ipv6(proxy_address_families_[id]));
+                    // Both conventional DNS transports are carried to the managed relay,
+                    // which talks HTTPS directly to the DoH endpoint (no SOCKS5 proxy).
+                    target.selected = true;
+                    target.transport_supported = true;
+                    target.family_supported = v4
+                        ? dns_doh_ports_.udp_v4 != 0 && dns_doh_ports_.tcp_v4 != 0
+                        : dns_doh_ports_.udp_v6 != 0 && dns_doh_ports_.tcp_v6 != 0;
                     target.listener_port = dns_listener_port_locked<AddrT, Transport>();
+                }
+                else
+                {
+                    target.selected = dns_proxy_id_.has_value() && *dns_proxy_id_ < proxy_protocols_.size();
+                    if (target.selected)
+                    {
+                        const auto id = *dns_proxy_id_;
+                        target.transport_supported = Transport == dns_transport::tcp
+                            ? protocol_supports_tcp(proxy_protocols_[id])
+                            : protocol_supports_udp(proxy_protocols_[id]);
+                        target.family_supported = id >= proxy_address_families_.size() ||
+                            (v4 ? family_supports_ipv4(proxy_address_families_[id]) : family_supports_ipv6(proxy_address_families_[id]));
+                        target.listener_port = dns_listener_port_locked<AddrT, Transport>();
+                    }
                 }
 
                 relays_stopping = dns_udp_relays_stopping_;
@@ -3153,7 +3243,7 @@ namespace proxy
             bool ipv6 = false;
             {
                 std::shared_lock lock(lock_);
-                if (dns_mode_ != dns_routing_mode::proxy || !dns_proxy_id_)
+                if (dns_mode_ != dns_routing_mode::proxy || !dns_proxy_id_ || dns_doh_enabled_)
                     return;
 
                 const auto id = *dns_proxy_id_;

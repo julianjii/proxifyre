@@ -55,6 +55,56 @@ namespace ProxiFyre.Configuration
     }
 
     /// <summary>
+    /// A parsed DNS-over-HTTPS (DoH, RFC 8484) endpoint URL. The host may be a domain name or
+    /// an IP literal; parsing never performs DNS resolution.
+    /// </summary>
+    public sealed class DohEndpoint
+    {
+        internal DohEndpoint(string host, int port, string pathAndQuery, IPAddress address)
+        {
+            Host = host;
+            Port = port;
+            PathAndQuery = pathAndQuery;
+            Address = address;
+        }
+
+        /// <summary>The host name, or the IP literal without IPv6 brackets.</summary>
+        public string Host { get; }
+
+        public int Port { get; }
+
+        /// <summary>The HTTP request target, beginning with '/'.</summary>
+        public string PathAndQuery { get; }
+
+        /// <summary>The IP literal, or null when <see cref="Host"/> is a domain name.</summary>
+        public IPAddress Address { get; }
+
+        public bool IsIpLiteral => Address != null;
+
+        public bool IsIpv6 => Address != null && Address.AddressFamily == AddressFamily.InterNetworkV6;
+
+        public override string ToString()
+        {
+            var host = IsIpv6 ? "[" + Host + "]" : Host;
+            var port = Port == 443 ? string.Empty : ":" + Port.ToString(CultureInfo.InvariantCulture);
+            return "https://" + host + port + PathAndQuery;
+        }
+    }
+
+    public enum DohUrlParseError
+    {
+        None,
+        Missing,
+        InvalidScheme,
+        UserInfoNotAllowed,
+        InvalidHost,
+        InvalidPort,
+        InvalidPath,
+        FragmentNotAllowed,
+        UnusableAddress
+    }
+
+    /// <summary>
     /// DNS configuration helpers shared by the service, validator, and GUI. They never perform
     /// DNS resolution.
     /// </summary>
@@ -68,12 +118,15 @@ namespace ProxiFyre.Configuration
 
         /// <summary>
         /// The trimmed proxy id that DNS Proxy mode routes through, or null when DNS does not
-        /// reference a rule (DNS omitted, Direct, an unknown mode, or no proxyId).
+        /// reference a rule (DNS omitted, Direct, DoH configured, an unknown mode, or no proxyId).
+        /// A configured DoH URL connects directly to the DoH endpoint and never uses a proxy.
         /// </summary>
         public static string GetReferencedProxyId(DnsSettings settings)
         {
+            if (settings == null || !string.IsNullOrWhiteSpace(settings.DohUrl))
+                return null;
             DnsRoutingMode mode;
-            if (settings == null || !TryGetMode(settings.Mode, out mode) || mode != DnsRoutingMode.Proxy)
+            if (!TryGetMode(settings.Mode, out mode) || mode != DnsRoutingMode.Proxy)
                 return null;
             return GetNamedProxyId(settings);
         }
@@ -278,6 +331,209 @@ namespace ProxiFyre.Configuration
             }
 
             result = new DnsServerOverride(address, port);
+            return true;
+        }
+
+        /// <summary>
+        /// Parses an RFC 8484 DNS-over-HTTPS endpoint URL such as
+        /// <c>https://cloudflare-dns.com/dns-query</c>. Only HTTPS URLs are accepted; user info
+        /// and fragments are rejected, the port defaults to 443, and the host may be a domain
+        /// name, an IPv4 literal, or a bracketed IPv6 literal. The URL is parsed without
+        /// resolving the host name.
+        /// </summary>
+        public static bool TryParseDohUrl(string value, out DohEndpoint result, out DohUrlParseError error)
+        {
+            result = null;
+            error = DohUrlParseError.None;
+
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                error = DohUrlParseError.Missing;
+                return false;
+            }
+
+            var candidate = value.Trim();
+            const string scheme = "https://";
+            if (!candidate.StartsWith(scheme, StringComparison.OrdinalIgnoreCase))
+            {
+                error = DohUrlParseError.InvalidScheme;
+                return false;
+            }
+
+            var rest = candidate.Substring(scheme.Length);
+            if (rest.IndexOf('#') >= 0)
+            {
+                error = DohUrlParseError.FragmentNotAllowed;
+                return false;
+            }
+
+            var authorityEnd = rest.IndexOfAny(new[] { '/', '?' });
+            string authority;
+            string pathAndQuery;
+            if (authorityEnd < 0)
+            {
+                authority = rest;
+                pathAndQuery = "/";
+            }
+            else
+            {
+                authority = rest.Substring(0, authorityEnd);
+                pathAndQuery = rest.Substring(authorityEnd);
+            }
+
+            if (pathAndQuery.Length == 0)
+                pathAndQuery = "/";
+            else if (pathAndQuery[0] == '?')
+                pathAndQuery = "/" + pathAndQuery;
+
+            if (authority.Length == 0)
+            {
+                error = DohUrlParseError.InvalidHost;
+                return false;
+            }
+            if (authority.IndexOf('@') >= 0)
+            {
+                error = DohUrlParseError.UserInfoNotAllowed;
+                return false;
+            }
+            if (pathAndQuery.Any(c => c <= ' ' || c == '\u007f'))
+            {
+                error = DohUrlParseError.InvalidPath;
+                return false;
+            }
+
+            string hostText;
+            var port = 443;
+            IPAddress address = null;
+
+            if (authority.StartsWith("[", StringComparison.Ordinal))
+            {
+                var closing = authority.IndexOf(']');
+                if (closing <= 1)
+                {
+                    error = DohUrlParseError.InvalidHost;
+                    return false;
+                }
+
+                hostText = authority.Substring(1, closing - 1);
+                var tail = authority.Substring(closing + 1);
+                if (tail.Length > 0)
+                {
+                    if (tail[0] != ':' || !TryParsePort(tail.Substring(1), out port))
+                    {
+                        error = tail[0] == ':' ? DohUrlParseError.InvalidPort : DohUrlParseError.InvalidHost;
+                        return false;
+                    }
+                }
+
+                if (!IPAddress.TryParse(hostText, out address) || address.AddressFamily != AddressFamily.InterNetworkV6)
+                {
+                    error = DohUrlParseError.InvalidHost;
+                    return false;
+                }
+            }
+            else
+            {
+                var firstColon = authority.IndexOf(':');
+                if (firstColon >= 0)
+                {
+                    if (authority.IndexOf(':', firstColon + 1) >= 0 || firstColon == 0)
+                    {
+                        error = DohUrlParseError.InvalidHost;
+                        return false;
+                    }
+
+                    hostText = authority.Substring(0, firstColon);
+                    if (!TryParsePort(authority.Substring(firstColon + 1), out port))
+                    {
+                        error = DohUrlParseError.InvalidPort;
+                        return false;
+                    }
+                }
+                else
+                {
+                    hostText = authority;
+                }
+
+                if (hostText.Length == 0)
+                {
+                    error = DohUrlParseError.InvalidHost;
+                    return false;
+                }
+
+                var numericHost = hostText.All(c => (c >= '0' && c <= '9') || c == '.');
+                if (numericHost)
+                {
+                    var parts = hostText.Split('.');
+                    if (parts.Length != 4 || parts.Any(part => part.Length == 0 || part.Length > 3 ||
+                        !part.All(c => c >= '0' && c <= '9') || (part.Length > 1 && part[0] == '0')) ||
+                        !IPAddress.TryParse(hostText, out address) ||
+                        address.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        error = DohUrlParseError.InvalidHost;
+                        return false;
+                    }
+                }
+                else
+                {
+                    hostText = hostText.ToLowerInvariant();
+                    if (hostText.EndsWith(".", StringComparison.Ordinal))
+                        hostText = hostText.Substring(0, hostText.Length - 1);
+                    if (!IsValidHostName(hostText))
+                    {
+                        error = DohUrlParseError.InvalidHost;
+                        return false;
+                    }
+                }
+            }
+
+            if (address != null)
+            {
+                if (address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    var bytes = address.GetAddressBytes();
+                    if (address.Equals(IPAddress.Any) || address.Equals(IPAddress.Broadcast) ||
+                        (bytes[0] >= 224 && bytes[0] <= 239))
+                    {
+                        error = DohUrlParseError.UnusableAddress;
+                        return false;
+                    }
+                }
+                else if (address.Equals(IPAddress.IPv6Any) || address.IsIPv6Multicast || address.IsIPv4MappedToIPv6)
+                {
+                    error = DohUrlParseError.UnusableAddress;
+                    return false;
+                }
+
+                hostText = address.ToString();
+            }
+
+            result = new DohEndpoint(hostText, port, pathAndQuery, address);
+            return true;
+        }
+
+        private static bool IsValidHostName(string host)
+        {
+            if (string.IsNullOrEmpty(host) || host.Length > 253)
+                return false;
+            if (host[host.Length - 1] == '.')
+                host = host.Substring(0, host.Length - 1);
+            if (host.Length == 0)
+                return false;
+
+            var labels = host.Split('.');
+            foreach (var label in labels)
+            {
+                if (label.Length == 0 || label.Length > 63)
+                    return false;
+                if (label[0] == '-' || label[label.Length - 1] == '-')
+                    return false;
+                foreach (var c in label)
+                {
+                    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+                        return false;
+                }
+            }
             return true;
         }
 

@@ -83,6 +83,7 @@ namespace ProxiFyre.Configuration
                 Mode = mode,
                 ProxyId = EmptyToNull(dns.ProxyId),
                 ServerOverride = EmptyToNull(dns.ServerOverride),
+                DohUrl = EmptyToNull(dns.DohUrl),
                 ExtensionData = CloneExtensionData(dns.ExtensionData)
             };
         }

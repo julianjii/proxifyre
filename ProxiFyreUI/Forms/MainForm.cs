@@ -374,6 +374,7 @@ namespace ProxiFyreUI.Forms
                     ? -1
                     : mode == DnsRoutingMode.Proxy ? 1 : 0;
                 dnsServerOverrideTextBox.Text = dns?.ServerOverride ?? string.Empty;
+                dnsDohUrlTextBox.Text = dns?.DohUrl ?? string.Empty;
                 RefreshDnsProxyChoices();
             }
             finally
@@ -456,6 +457,8 @@ namespace ProxiFyreUI.Forms
 
             var serverOverride = dnsServerOverrideTextBox.Text.Trim();
             dns.ServerOverride = serverOverride.Length == 0 ? null : serverOverride;
+            var dohUrl = dnsDohUrlTextBox.Text.Trim();
+            dns.DohUrl = dohUrl.Length == 0 ? null : dohUrl;
             configuration.Dns = dns;
             MarkConfigurationChanged();
 
@@ -478,7 +481,8 @@ namespace ProxiFyreUI.Forms
             var configuration = _workspace.Configuration;
             var index = DnsProxyRuleIndex(configuration);
             var rule = index < 0 ? null : configuration.Proxies[index];
-            var show = rule != null && !rule.Enabled;
+            var dohActive = configuration.Dns != null && !string.IsNullOrWhiteSpace(configuration.Dns.DohUrl);
+            var show = rule != null && !rule.Enabled && !dohActive;
             if (show)
             {
                 var number = index + 1;
@@ -565,9 +569,13 @@ namespace ProxiFyreUI.Forms
             // Settings that apply only to Proxy mode are disabled, not cleared, in Direct mode.
             dnsProxyComboBox.Enabled = editable && proxyMode;
             dnsServerOverrideTextBox.Enabled = editable && proxyMode;
+            // DoH works in either mode and connects directly without a proxy.
+            dnsDohUrlTextBox.Enabled = editable;
             dnsProxyLabel.Enabled = proxyMode;
             dnsServerOverrideLabel.Enabled = proxyMode;
             dnsServerOverrideHintLabel.Enabled = proxyMode;
+            dnsDohUrlLabel.Enabled = true;
+            dnsDohUrlHintLabel.Enabled = true;
             UpdateDnsProxyDisabledNotice();
         }
 
