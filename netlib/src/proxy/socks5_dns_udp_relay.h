@@ -27,7 +27,9 @@
 #include <random>
 #include <thread>
 
+#include "dns_cache.h"
 #include "dns_udp_multiplexer.h"
+#include "doh_client.h"
 #include "udp_control_channel_policy.h"
 #include "socks5_udp_association.h"
 
@@ -87,7 +89,9 @@ namespace proxy
             std::function<authorize_client_t> authorize_client,
             std::function<relay_endpoint_observed_t> relay_endpoint_observed = {},
             const log_level log_level = log_level::error,
-            std::shared_ptr<std::ostream> log_stream = nullptr)
+            std::shared_ptr<std::ostream> log_stream = nullptr,
+            std::shared_ptr<dns_cache> cache = nullptr,
+            std::shared_ptr<doh_client> doh = nullptr)
             : logger(log_level, std::move(log_stream)),
             upstream_(upstream),
             credentials_(std::move(credentials)),
@@ -95,7 +99,9 @@ namespace proxy
             server_override_(std::move(server_override)),
             authorize_client_(std::move(authorize_client)),
             relay_endpoint_observed_(std::move(relay_endpoint_observed)),
-            association_client_(log_level, logger::log_stream_)
+            association_client_(log_level, logger::log_stream_),
+            cache_(std::move(cache)),
+            doh_client_(std::move(doh))
         {
         }
 
@@ -130,13 +136,34 @@ namespace proxy
             {
                 listener_thread_ = std::thread(&socks5_dns_udp_relay::listener_loop, this);
                 maintenance_thread_ = std::thread(&socks5_dns_udp_relay::maintenance_loop, this);
+                if (doh_client_)
+                {
+                    doh_threads_.reserve(doh_worker_count);
+                    for (std::size_t i = 0; i < doh_worker_count; ++i)
+                        doh_threads_.emplace_back(&socks5_dns_udp_relay::doh_worker_loop, this);
+                }
             }
             catch (const std::exception& e)
             {
                 NETLIB_ERROR("DNS relay: failed to start its threads: {}", e.what());
                 stopping_.store(true, std::memory_order_release);
+                {
+                    std::scoped_lock lock(lock_);
+                    maintenance_cv_.notify_all();
+                }
+                doh_cv_.notify_all();
                 if (listener_thread_.joinable())
                     listener_thread_.join();
+                if (maintenance_thread_.joinable())
+                    maintenance_thread_.join();
+                for (auto& thread : doh_threads_)
+                    if (thread.joinable())
+                        thread.join();
+                doh_threads_.clear();
+                {
+                    std::scoped_lock lock(doh_mutex_);
+                    doh_queue_.clear();
+                }
                 closesocket(listener_socket_);
                 listener_socket_ = INVALID_SOCKET;
                 return false;
@@ -167,11 +194,23 @@ namespace proxy
                 std::scoped_lock lock(lock_);
                 maintenance_cv_.notify_all();
             }
+            doh_cv_.notify_all();
 
             if (listener_thread_.joinable())
                 listener_thread_.join();
             if (maintenance_thread_.joinable())
                 maintenance_thread_.join();
+
+            // Join DoH workers before closing listener_socket_ so no worker can touch a closed
+            // socket or a destroyed relay.
+            for (auto& thread : doh_threads_)
+                if (thread.joinable())
+                    thread.join();
+            doh_threads_.clear();
+            {
+                std::scoped_lock lock(doh_mutex_);
+                doh_queue_.clear();
+            }
 
             std::unique_ptr<association> current;
             {
@@ -232,11 +271,19 @@ namespace proxy
             std::vector<uint8_t> datagram;
         };
 
+        struct doh_work_item
+        {
+            client_t client;
+            std::vector<uint8_t> query;
+        };
+
         static constexpr uint8_t own_address_type = address_type_t::af_type == AF_INET ? 1 : 4;
         static constexpr std::size_t own_address_size = address_type_t::af_type == AF_INET ? 4 : 16;
         static constexpr DWORD receive_timeout_ms = 500;
         static constexpr std::size_t max_datagram_size = 65535;
         static constexpr std::chrono::seconds report_interval{ 30 };
+        static constexpr std::size_t doh_worker_count = 4;
+        static constexpr std::size_t max_doh_queue_depth = 256;
 
         // --- Configuration -------------------------------------------------------------------
 
@@ -247,6 +294,8 @@ namespace proxy
         std::function<authorize_client_t> authorize_client_;
         std::function<relay_endpoint_observed_t> relay_endpoint_observed_;
         socks5_udp_association_client<address_type_t> association_client_;
+        std::shared_ptr<dns_cache> cache_;
+        std::shared_ptr<doh_client> doh_client_;
 
         // --- State (lock_ protects everything below except the atomics and the listener) -----
 
@@ -261,6 +310,12 @@ namespace proxy
         /// Control socket of an association being opened, so stop() can interrupt it.
         std::mutex handshake_lock_;
         SOCKET handshake_socket_{ INVALID_SOCKET };
+
+        // Fixed-size DoH worker pool; guarded by doh_mutex_ and joined by stop().
+        std::mutex doh_mutex_;
+        std::condition_variable doh_cv_;
+        std::deque<doh_work_item> doh_queue_;
+        std::vector<std::thread> doh_threads_;
 
         SOCKET listener_socket_{ INVALID_SOCKET };
         uint16_t listener_port_{ 0 };
@@ -541,6 +596,38 @@ namespace proxy
                 return;
             }
 
+            // 1. Serve from in-memory DNS cache when available (works for both plain DNS and DoH).
+            if (cache_)
+            {
+                std::vector<uint8_t> cached_response;
+                if (cache_->lookup(header->data, header->data_size, cached_response))
+                {
+                    if (send_socks5_udp_response(*client, cached_response))
+                        ++stage_answers_delivered_;
+                    else
+                        ++dropped_send_failures_;
+                    return;
+                }
+            }
+
+            // 2. When DoH is configured, enqueue for the bounded worker pool.
+            if (doh_client_)
+            {
+                doh_work_item item{ *client, std::vector<uint8_t>(header->data, header->data + header->data_size) };
+                {
+                    std::scoped_lock doh_lock(doh_mutex_);
+                    if (stopping_.load(std::memory_order_acquire) || doh_queue_.size() >= max_doh_queue_depth)
+                    {
+                        ++dropped_unavailable_;
+                        return;
+                    }
+                    doh_queue_.push_back(std::move(item));
+                }
+                doh_cv_.notify_one();
+                return;
+            }
+
+            // 3. Plain DNS path via the shared SOCKS5 UDP association.
             std::vector<uint8_t> datagram(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(size));
 
             std::scoped_lock lock(lock_);
@@ -560,6 +647,78 @@ namespace proxy
             }
 
             maintenance_cv_.notify_all();
+        }
+
+        void doh_worker_loop()
+        {
+            for (;;)
+            {
+                doh_work_item item;
+                {
+                    std::unique_lock doh_lock(doh_mutex_);
+                    doh_cv_.wait(doh_lock, [this]
+                    {
+                        return stopping_.load(std::memory_order_acquire) || !doh_queue_.empty();
+                    });
+                    if (stopping_.load(std::memory_order_acquire))
+                        return;
+                    item = std::move(doh_queue_.front());
+                    doh_queue_.pop_front();
+                }
+
+                std::vector<uint8_t> response;
+                std::string error;
+                if (!doh_client_->resolve(item.query.data(), item.query.size(), response, error))
+                {
+                    ++dropped_unavailable_;
+                    NETLIB_DEBUG("DNS relay (DoH): resolve failed: {}", error);
+                    continue;
+                }
+
+                if (cache_)
+                    cache_->store(response.data(), response.size());
+                if (stopping_.load(std::memory_order_acquire))
+                    return;
+
+                if (send_socks5_udp_response(item.client, response))
+                    ++stage_answers_delivered_;
+                else
+                    ++dropped_send_failures_;
+            }
+        }
+
+        bool send_socks5_udp_response(const client_t& client, const std::vector<uint8_t>& dns_response) noexcept
+        {
+            if (listener_socket_ == INVALID_SOCKET || dns_response.size() < dns_header_size)
+                return false;
+
+            const auto id = dns_message_id(dns_response.data(), dns_response.size());
+            if (!id)
+                return false;
+
+            socks5_udp_datagram_view view{};
+            view.data = dns_response.data();
+            view.data_size = dns_response.size();
+
+            const std::size_t needed = 4 + own_address_size + 2 + dns_response.size();
+            uint8_t stack_packet[2048]{};
+            std::vector<uint8_t> heap_packet;
+            uint8_t* packet_data = stack_packet;
+            if (needed > sizeof(stack_packet))
+            {
+                heap_packet.resize(needed);
+                packet_data = heap_packet.data();
+            }
+
+            const auto written = build_dns_client_answer(view,
+                reinterpret_cast<const uint8_t*>(&client.endpoint.ip), own_address_size, dns_port,
+                *id, packet_data, needed);
+            if (written == 0)
+                return false;
+
+            const auto [to, to_size] = sockaddr_from(client);
+            return sendto(listener_socket_, reinterpret_cast<const char*>(packet_data), static_cast<int>(written),
+                0, reinterpret_cast<const sockaddr*>(&to), to_size) != SOCKET_ERROR;
         }
 
         void reader_loop(association* const owner)
@@ -616,6 +775,14 @@ namespace proxy
                     ++dropped_unmatched_answers_;
                     ++stage_answers_unmatched_;
                     continue;
+                }
+
+                // Store successful plain DNS responses in the shared cache.
+                if (cache_)
+                {
+                    const auto parsed_answer = parse_socks5_udp_datagram(answer.data(), result.size);
+                    if (parsed_answer && parsed_answer->data_size >= dns_header_size)
+                        cache_->store(parsed_answer->data, parsed_answer->data_size);
                 }
 
                 const auto [to, to_size] = sockaddr_from(*result.client);

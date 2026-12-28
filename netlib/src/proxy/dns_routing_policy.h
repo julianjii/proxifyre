@@ -863,6 +863,157 @@ namespace proxy
         return result;
     }
 
+    /// Type of a dedicated DNS server setting.
+    enum class dns_server_type : uint8_t
+    {
+        none,
+        plain, ///< Plain DNS IPv4/IPv6 literal with optional port (default 53)
+        doh    ///< DNS over HTTPS URL starting with https:// (default port 443)
+    };
+
+    /// Parsed dedicated DNS server specification (plain DNS or DoH URL).
+    struct dns_server_spec
+    {
+        dns_server_type type{ dns_server_type::none };
+        std::string raw;
+        std::string host;     ///< IP literal (brackets removed) or DoH host name
+        uint16_t port{ dns_port };
+        std::string path;     ///< DoH request path (e.g. "/dns-query"), empty for plain DNS
+        bool bracketed{};     ///< written as [address] or [address]:port for plain IPv6
+    };
+
+    /**
+     * @brief Parses a DNS server override specification (plain IP literal or DoH HTTPS URL)
+     *        without resolving host names. Plain http:// URLs are rejected.
+     */
+    [[nodiscard]] inline std::optional<dns_server_spec> parse_dns_server_spec(std::string_view value)
+    {
+        const auto is_space = [](const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+        while (!value.empty() && is_space(value.front()))
+            value.remove_prefix(1);
+        while (!value.empty() && is_space(value.back()))
+            value.remove_suffix(1);
+        if (value.empty())
+            return std::nullopt;
+
+        const auto parse_port = [](const std::string_view text) -> std::optional<uint16_t>
+        {
+            if (text.empty() || text.size() > 5)
+                return std::nullopt;
+            uint32_t port = 0;
+            for (const char c : text)
+            {
+                if (c < '0' || c > '9')
+                    return std::nullopt;
+                port = port * 10u + static_cast<uint32_t>(c - '0');
+            }
+            if (port == 0 || port > 65535)
+                return std::nullopt;
+            return static_cast<uint16_t>(port);
+        };
+
+        const auto starts_with_ci = [](const std::string_view text, const std::string_view prefix)
+        {
+            if (text.size() < prefix.size())
+                return false;
+            for (std::size_t i = 0; i < prefix.size(); ++i)
+            {
+                auto a = text[i];
+                auto b = prefix[i];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) return false;
+            }
+            return true;
+        };
+
+        if (starts_with_ci(value, "http://"))
+            return std::nullopt;
+
+        if (starts_with_ci(value, "https://"))
+        {
+            dns_server_spec spec;
+            spec.type = dns_server_type::doh;
+            spec.raw = std::string{ value };
+            spec.port = 443;
+
+            const auto after_scheme = value.substr(8);
+            const auto path_pos = after_scheme.find_first_of("/?#");
+            const auto authority = path_pos == std::string_view::npos ? after_scheme : after_scheme.substr(0, path_pos);
+            if (authority.empty() || authority.find('@') != std::string_view::npos)
+                return std::nullopt;
+
+            auto rest_target = path_pos == std::string_view::npos ? std::string_view{} : after_scheme.substr(path_pos);
+            const auto fragment_pos = rest_target.find('#');
+            if (fragment_pos != std::string_view::npos)
+                rest_target = rest_target.substr(0, fragment_pos);
+            if (rest_target.empty())
+                spec.path = "/dns-query";
+            else if (rest_target.front() == '/')
+                spec.path = std::string{ rest_target };
+            else
+                spec.path = "/" + std::string{ rest_target };
+
+            if (spec.path.empty() || spec.path.front() != '/' ||
+                std::any_of(spec.path.begin(), spec.path.end(), [](const char c) { return static_cast<unsigned char>(c) <= 0x20; }))
+                return std::nullopt;
+
+            if (authority.front() == '[')
+            {
+                const auto closing = authority.find(']');
+                if (closing == std::string_view::npos || closing == 1)
+                    return std::nullopt;
+                spec.host = std::string{ authority.substr(1, closing - 1) };
+                spec.bracketed = true;
+                const auto rest = authority.substr(closing + 1);
+                if (!rest.empty())
+                {
+                    if (rest.front() != ':')
+                        return std::nullopt;
+                    const auto port = parse_port(rest.substr(1));
+                    if (!port)
+                        return std::nullopt;
+                    spec.port = *port;
+                }
+            }
+            else
+            {
+                const auto colon = authority.rfind(':');
+                if (colon != std::string_view::npos)
+                {
+                    const auto port = parse_port(authority.substr(colon + 1));
+                    if (!port || colon == 0)
+                        return std::nullopt;
+                    spec.host = std::string{ authority.substr(0, colon) };
+                    spec.port = *port;
+                }
+                else
+                {
+                    spec.host = std::string{ authority };
+                }
+            }
+
+            if (spec.host.empty() ||
+                std::any_of(spec.host.begin(), spec.host.end(), [&](const char c)
+                    { return is_space(c) || c == '/' || c == '\\' || c == '%' || c == '[' || c == ']' || c == '@'; }))
+                return std::nullopt;
+
+            return spec;
+        }
+
+        const auto plain = split_dns_server_override(value);
+        if (!plain)
+            return std::nullopt;
+
+        dns_server_spec spec;
+        spec.type = dns_server_type::plain;
+        spec.raw = std::string{ value };
+        spec.host = plain->address;
+        spec.port = plain->port;
+        spec.bracketed = plain->bracketed;
+        return spec;
+    }
+
     /// Minimum size of a DNS message header (RFC 1035 section 4.1.1).
     inline constexpr std::size_t dns_header_size = 12;
 

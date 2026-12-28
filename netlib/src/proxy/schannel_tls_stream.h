@@ -19,6 +19,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -40,9 +41,19 @@ namespace proxy
             failed
         };
 
-        schannel_tls_stream(const SOCKET socket, socks5_tls_options options)
+        /// Optional underlying byte-stream transport (e.g. a nested TLS stream inside an outer
+        /// SOCKS5-TLS tunnel). When unset, I/O goes directly to socket_. receive() returns the
+        /// number of bytes read (>0) or <=0 on EOF/error; send() sends all length bytes or fails.
+        struct transport_io
+        {
+            std::function<int(char*, int)> receive;
+            std::function<bool(const char*, int)> send;
+        };
+
+        schannel_tls_stream(const SOCKET socket, socks5_tls_options options, transport_io io = {})
             : socket_(socket),
               options_(std::move(options)),
+              io_(std::move(io)),
               read_buffer_(tls_read_buffer_size)
         {
         }
@@ -733,6 +744,18 @@ namespace proxy
                 }
             }
 
+            if (io_.receive)
+            {
+                const auto received = io_.receive(read_buffer_.data(), static_cast<int>(read_buffer_.size()));
+                if (received <= 0)
+                {
+                    last_error_ = "SChannel TLS transport receive failed or closed.";
+                    return false;
+                }
+                encrypted_buffer_.insert(encrypted_buffer_.end(), read_buffer_.data(), read_buffer_.data() + received);
+                return true;
+            }
+
             const auto received = recv(socket_, read_buffer_.data(), static_cast<int>(read_buffer_.size()), 0);
             if (received == SOCKET_ERROR)
             {
@@ -751,6 +774,16 @@ namespace proxy
 
         [[nodiscard]] bool raw_send_all(const void* const data, const int length)
         {
+            if (io_.send)
+            {
+                if (!io_.send(static_cast<const char*>(data), length))
+                {
+                    last_error_ = "SChannel TLS transport send failed.";
+                    return false;
+                }
+                return true;
+            }
+
             auto* bytes = static_cast<const char*>(data);
             int sent_total = 0;
             while (sent_total < length)
@@ -882,6 +915,7 @@ namespace proxy
 
         SOCKET socket_{ INVALID_SOCKET };
         socks5_tls_options options_;
+        transport_io io_;
         CredHandle credentials_{};
         CtxtHandle context_{};
         SecPkgContext_StreamSizes stream_sizes_{};

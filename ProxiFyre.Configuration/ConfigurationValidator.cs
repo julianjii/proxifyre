@@ -2238,40 +2238,59 @@ namespace ProxiFyre.Configuration
             DnsServerOverride serverOverride = null;
             if (!string.IsNullOrWhiteSpace(dns.ServerOverride))
             {
-                DnsServerOverrideParseError error;
-                if (!DnsConfiguration.TryParseServerOverride(dns.ServerOverride, out serverOverride, out error))
+                if (dns.ServerOverride.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 {
-                    issues.Add(Error(
-                        error == DnsServerOverrideParseError.InvalidPort ? "DNS_SERVER_OVERRIDE_PORT_INVALID" : "DNS_SERVER_OVERRIDE_INVALID",
-                        error == DnsServerOverrideParseError.InvalidPort
-                            ? "The DNS server override port must be an integer from 1 to 65535."
-                            : error == DnsServerOverrideParseError.UnusableAddress
-                                ? "The DNS server override must be a unicast address (not unspecified, broadcast, multicast, or IPv4-mapped)."
-                                : "The DNS server override must be an IPv4 or IPv6 address literal such as 1.1.1.1 or " +
-                                  "[2606:4700:4700::1111]:53. Host names are not accepted because resolving them would itself require DNS.",
-                        "dns.serverOverride"));
-                    return;
+                    if (!DnsConfiguration.IsValidDohUrl(dns.ServerOverride))
+                    {
+                        issues.Add(Error(
+                            "DNS_SERVER_OVERRIDE_INVALID",
+                            "The DoH URL must be a valid HTTPS URL such as https://223.6.6.6/dns-query (plain http:// and userinfo are not allowed).",
+                            "dns.serverOverride"));
+                        return;
+                    }
+                }
+                else
+                {
+                    DnsServerOverrideParseError error;
+                    if (!DnsConfiguration.TryParseServerOverride(dns.ServerOverride, out serverOverride, out error))
+                    {
+                        issues.Add(Error(
+                            error == DnsServerOverrideParseError.InvalidPort ? "DNS_SERVER_OVERRIDE_PORT_INVALID" : "DNS_SERVER_OVERRIDE_INVALID",
+                            error == DnsServerOverrideParseError.InvalidPort
+                                ? "The DNS server override port must be an integer from 1 to 65535."
+                                : error == DnsServerOverrideParseError.UnusableAddress
+                                    ? "The DNS server override must be a unicast address (not unspecified, broadcast, multicast, or IPv4-mapped)."
+                                    : "The DNS server override must be an IPv4 or IPv6 address literal (such as 1.1.1.1 or " +
+                                      "[2606:4700:4700::1111]:53) or a DoH HTTPS URL (such as https://223.6.6.6/dns-query).",
+                            "dns.serverOverride"));
+                        return;
+                    }
                 }
 
-                var overrideFamily = serverOverride.IsIpv6 ? ProxyAddressFamilySelection.Ipv6 : ProxyAddressFamilySelection.Ipv4;
-                if ((families & overrideFamily) == 0)
+                if (serverOverride != null)
                 {
-                    issues.Add(Error(
-                        "DNS_SERVER_OVERRIDE_FAMILY_UNSUPPORTED",
-                        "The DNS server override is " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + " but the DNS proxy (rule " +
-                        (ruleIndex + 1) + ") does not accept " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + " destinations.",
-                        "dns.serverOverride"));
-                    return;
+                    var overrideFamily = serverOverride.IsIpv6 ? ProxyAddressFamilySelection.Ipv6 : ProxyAddressFamilySelection.Ipv4;
+                    if ((families & overrideFamily) == 0)
+                    {
+                        issues.Add(Error(
+                            "DNS_SERVER_OVERRIDE_FAMILY_UNSUPPORTED",
+                            "The DNS server override is " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + " but the DNS proxy (rule " +
+                            (ruleIndex + 1) + ") does not accept " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + " destinations.",
+                            "dns.serverOverride"));
+                    }
+                    else
+                    {
+                        issues.Add(Warning(
+                            "DNS_SERVER_OVERRIDE_OTHER_FAMILY_BLOCKED",
+                            "DNS queries addressed to " + (serverOverride.IsIpv6 ? "IPv4" : "IPv6") + " servers are blocked because the " +
+                            "server override is " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + ". Name resolution then relies on Windows " +
+                            "querying a DNS server of the override's address family.",
+                            "dns.serverOverride"));
+                    }
                 }
-
-                issues.Add(Warning(
-                    "DNS_SERVER_OVERRIDE_OTHER_FAMILY_BLOCKED",
-                    "DNS queries addressed to " + (serverOverride.IsIpv6 ? "IPv4" : "IPv6") + " servers are blocked because the " +
-                    "server override is " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + ". Name resolution then relies on Windows " +
-                    "querying a DNS server of the override's address family.",
-                    "dns.serverOverride"));
             }
-            else if (families != ProxyAddressFamilySelection.Both)
+
+            if (serverOverride == null && families != ProxyAddressFamilySelection.Both)
             {
                 var unsupported = (families & ProxyAddressFamilySelection.Ipv6) == 0 ? "IPv6" : "IPv4";
                 issues.Add(Warning(
@@ -2280,6 +2299,88 @@ namespace ProxiFyre.Configuration
                     "addressed to " + unsupported + " servers are blocked rather than sent directly.",
                     "dns.proxyId"));
             }
+
+            // DNS Proxy mode routes DNS per matched rule: every enabled rule that can match an
+            // application carries the DNS of the applications routed through it, not only the
+            // rule named by dns.proxyId. Validate those rules as DNS carriers as well.
+            for (var index = 0; index < rules.Count; index++)
+            {
+                if (index == ruleIndex)
+                    continue;
+
+                var otherRule = rules[index];
+                if (!IsEnabled(otherRule) || !HasMeaningfulAppNames(otherRule))
+                    continue;
+
+                ProxyProtocolSelection otherProtocols;
+                try
+                {
+                    otherProtocols = ConfigurationValueParser.GetProtocols(otherRule.SupportedProtocols);
+                }
+                catch (InvalidOperationException)
+                {
+                    continue; // PROTOCOL_UNKNOWN is already reported for the rule.
+                }
+
+                if (otherProtocols != ProxyProtocolSelection.Both)
+                {
+                    issues.Add(Error(
+                        "DNS_PROXY_PROTOCOLS_UNSUPPORTED",
+                        "Rule " + (index + 1) + " matches applications whose DNS is routed through it in DNS Proxy mode, so it must " +
+                        "support both TCP and UDP too: DNS uses UDP and falls back to TCP for truncated answers. Enable both protocols " +
+                        "on that rule.",
+                        RulePath(index) + ".supportedProtocols",
+                        index));
+                }
+
+                ProxyAddressFamilySelection otherFamilies;
+                try
+                {
+                    otherFamilies = ConfigurationValueParser.GetAddressFamilies(otherRule.SupportedAddressFamilies);
+                }
+                catch (InvalidOperationException)
+                {
+                    continue; // ADDRESS_FAMILIES_EMPTY or ADDRESS_FAMILY_UNKNOWN is already reported.
+                }
+
+                if (serverOverride != null)
+                {
+                    var overrideFamily = serverOverride.IsIpv6 ? ProxyAddressFamilySelection.Ipv6 : ProxyAddressFamilySelection.Ipv4;
+                    if ((otherFamilies & overrideFamily) == 0)
+                    {
+                        issues.Add(Error(
+                            "DNS_SERVER_OVERRIDE_FAMILY_UNSUPPORTED",
+                            "The DNS server override is " + (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + " but rule " + (index + 1) +
+                            ", which carries DNS for the applications it matches, does not accept " +
+                            (serverOverride.IsIpv6 ? "IPv6" : "IPv4") + " destinations; DNS queries from those applications are blocked.",
+                            RulePath(index) + ".supportedAddressFamilies",
+                            index));
+                    }
+                }
+                else if (otherFamilies != ProxyAddressFamilySelection.Both)
+                {
+                    var unsupported = (otherFamilies & ProxyAddressFamilySelection.Ipv6) == 0 ? "IPv6" : "IPv4";
+                    issues.Add(Warning(
+                        "DNS_PROXY_FAMILY_BLOCKED",
+                        "Rule " + (index + 1) + " does not accept " + unsupported + " destinations, so DNS queries addressed to " +
+                        unsupported + " servers from applications it matches are blocked rather than sent directly.",
+                        RulePath(index) + ".supportedAddressFamilies",
+                        index));
+                }
+            }
+        }
+
+        /// <summary>
+        /// Whether @p rule can match an application (a non-blank entry, or the explicit empty
+        /// catch-all string). A rule without one never carries traffic, so DNS Proxy mode needs
+        /// nothing from its proxy.
+        /// </summary>
+        private static bool HasMeaningfulAppNames(ProxyRule rule)
+        {
+            if (rule == null || rule.AppNames == null)
+                return false;
+
+            return rule.AppNames.Any(entry => entry == string.Empty || !string.IsNullOrWhiteSpace(entry));
         }
 
         /// <summary>

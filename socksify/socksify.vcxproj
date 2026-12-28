@@ -274,8 +274,10 @@
     <ClInclude Include="..\netlib\src\proxy\process_routing_policy.h" />
     <ClInclude Include="..\netlib\src\proxy\app_match_pattern.h" />
     <ClInclude Include="..\netlib\src\proxy\inherited_routing_policy.h" />
+    <ClInclude Include="..\netlib\src\proxy\dns_cache.h" />
     <ClInclude Include="..\netlib\src\proxy\dns_routing_policy.h" />
     <ClInclude Include="..\netlib\src\proxy\dns_udp_multiplexer.h" />
+    <ClInclude Include="..\netlib\src\proxy\doh_client.h" />
     <ClInclude Include="..\netlib\src\proxy\socks5_dns_udp_relay.h" />
     <ClInclude Include="..\netlib\src\proxy\socks5_udp_association.h" />
     <ClInclude Include="..\netlib\src\proxy\socks5_common.h" />

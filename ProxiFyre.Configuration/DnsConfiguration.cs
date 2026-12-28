@@ -167,6 +167,37 @@ namespace ProxiFyre.Configuration
         }
 
         /// <summary>
+        /// Returns true when <paramref name="value"/> is a valid HTTPS DoH URL (rejects plain http://,
+        /// userinfo, empty host, or whitespace/control characters in host or path).
+        /// </summary>
+        public static bool IsValidDohUrl(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return false;
+
+            var candidate = value.Trim();
+            if (!candidate.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            Uri uri;
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out uri))
+                return false;
+
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (string.IsNullOrEmpty(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo))
+                return false;
+            if (uri.Host.Any(c => char.IsWhiteSpace(c) || c == '%' || c == '/' || c == '\\' || c == '@'))
+                return false;
+
+            var pathAndQuery = uri.PathAndQuery;
+            if (string.IsNullOrEmpty(pathAndQuery) || pathAndQuery[0] != '/' || pathAndQuery.Any(c => c <= 0x20))
+                return false;
+
+            return uri.Port > 0 && uri.Port <= 65535;
+        }
+
+        /// <summary>
         /// Parses a DNS server override: "1.1.1.1", "1.1.1.1:5353", "2606:4700:4700::1111",
         /// "[2606:4700:4700::1111]" or "[2606:4700:4700::1111]:5353". Host names are rejected so
         /// the override can never require DNS resolution itself. The syntax matches the native

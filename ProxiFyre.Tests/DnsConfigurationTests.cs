@@ -704,6 +704,81 @@ namespace ProxiFyre.Tests
             Assert.That(_normalizer.Normalize(configuration).Dns.Mode, Is.EqualTo("Tunnel"));
         }
 
+        // ---------------------------------------------------------------- per-route DNS carriers
+
+        [TestCase("TCP")]
+        [TestCase("UDP")]
+        public void OtherEnabledRuleMustSupportTcpAndUdpBecauseItCarriesItsApplicationsDns(string onlyProtocol)
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[0].SupportedProtocols = new List<string> { onlyProtocol };
+
+            var issue = HasError(_validator.Validate(configuration), "DNS_PROXY_PROTOCOLS_UNSUPPORTED",
+                "proxies[0].supportedProtocols");
+            Assert.That(issue.ProxyRuleIndex, Is.EqualTo(0));
+            StringAssert.Contains("Rule 1", issue.Message);
+        }
+
+        [Test]
+        public void OtherRuleMustSupportTcpAndUdpEvenWithDohOverride()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[0].SupportedProtocols = new List<string> { "UDP" };
+            configuration.Dns.ServerOverride = "https://223.6.6.6/dns-query";
+
+            HasError(_validator.Validate(configuration), "DNS_PROXY_PROTOCOLS_UNSUPPORTED",
+                "proxies[0].supportedProtocols");
+        }
+
+        [Test]
+        public void DisabledOtherRuleDoesNotNeedDnsCapabilities()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[0].Enabled = false;
+            configuration.Proxies[0].SupportedProtocols = new List<string> { "TCP" };
+
+            Assert.That(_validator.Validate(configuration).Issues.Any(issue => issue.Code == "DNS_PROXY_PROTOCOLS_UNSUPPORTED"),
+                Is.False);
+        }
+
+        [Test]
+        public void OtherRuleWithoutApplicationEntriesDoesNotNeedDnsCapabilities()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[0].AppNames = new List<string> { "  " };
+            configuration.Proxies[0].SupportedProtocols = new List<string> { "TCP" };
+
+            Assert.That(_validator.Validate(configuration).Issues.Any(issue => issue.Code == "DNS_PROXY_PROTOCOLS_UNSUPPORTED"),
+                Is.False);
+        }
+
+        [Test]
+        public void ServerOverrideFamilyMustBeSupportedByEveryEnabledRule()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[0].SupportedAddressFamilies = new List<string> { "IPv4" };
+            configuration.Dns.ServerOverride = "2606:4700:4700::1111";
+
+            var issue = HasError(_validator.Validate(configuration), "DNS_SERVER_OVERRIDE_FAMILY_UNSUPPORTED",
+                "proxies[0].supportedAddressFamilies");
+            Assert.That(issue.ProxyRuleIndex, Is.EqualTo(0));
+            StringAssert.Contains("rule 1", issue.Message);
+        }
+
+        [Test]
+        public void OtherRuleWithoutIpv6WarnsThatItsIpv6DnsIsBlocked()
+        {
+            var configuration = TwoProxyConfiguration();
+            configuration.Proxies[0].SupportedAddressFamilies = new List<string> { "IPv4" };
+
+            var warning = _validator.Validate(configuration).Warnings
+                .Single(issue => issue.Code == "DNS_PROXY_FAMILY_BLOCKED");
+            Assert.That(warning.Path, Is.EqualTo("proxies[0].supportedAddressFamilies"));
+            Assert.That(warning.ProxyRuleIndex, Is.EqualTo(0));
+            StringAssert.Contains("Rule 1", warning.Message);
+            StringAssert.Contains("IPv6", warning.Message);
+        }
+
         private static ValidationIssue HasWarning(ValidationResult result, string code, string path)
         {
             var issue = result.Issues.FirstOrDefault(item => item.Code == code);

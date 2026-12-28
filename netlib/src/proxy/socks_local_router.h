@@ -289,13 +289,22 @@ namespace proxy
         std::atomic_bool udp_relay_on_dns_port_{ false };
 
         /**
-         * @brief The DNS proxy's UDP path: one SOCKS5 UDP association per address family shared
-         *        by every UDP DNS query (socks5_dns_udp_relay.h). Created by start() in Proxy mode
-         *        when the selected proxy carries UDP for that family, destroyed by stop(). Their
-         *        listener ports are the DNS proxy's UDP listeners. Guarded by lock_.
+         * @brief Per-proxy DNS UDP relays used in Proxy mode: one pair per SOCKS5 proxy
+         *        (index-aligned with proxy_servers_; null where that proxy cannot carry UDP DNS
+         *        of the family). Created by start(), destroyed by stop(). Guarded by lock_.
          */
-        std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v4>> dns_udp_relay_v4_;
-        std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v6>> dns_udp_relay_v6_;
+        std::vector<std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v4>>> dns_proxy_relays_v4_;
+        std::vector<std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v6>>> dns_proxy_relays_v6_;
+        std::optional<dns_server_spec> dns_server_spec_;
+        std::shared_ptr<dns_cache> dns_cache_;
+
+        /**
+         * @brief Set when set_dns_routing() rejected a Proxy mode configuration. All intercepted
+         *        DNS is then blocked and no DNS relays are created, so a rejected configuration
+         *        fails closed instead of silently routing DNS through the remaining proxies.
+         *        Reset at the start of every set_dns_routing() call. Guarded by lock_.
+         */
+        bool dns_config_rejected_{ false };
 
         /// Set from the moment the DNS relays start stopping until stop() no longer processes
         /// packets: new UDP DNS is blocked, but the relays' listener ports are still recognized
@@ -725,12 +734,45 @@ namespace proxy
         }
 
         template <typename AddrT>
-        const auto& dns_udp_relay_for() const noexcept
+        const socks5_dns_udp_relay<AddrT>* dns_udp_relay_for_route_locked(const size_t proxy_index) const noexcept
         {
             if constexpr (std::is_same_v<AddrT, net::ip_address_v4>)
-                return dns_udp_relay_v4_;
+            {
+                if (proxy_index >= dns_proxy_relays_v4_.size())
+                    return nullptr;
+                return dns_proxy_relays_v4_[proxy_index].get();
+            }
             else
-                return dns_udp_relay_v6_;
+            {
+                if (proxy_index >= dns_proxy_relays_v6_.size())
+                    return nullptr;
+                return dns_proxy_relays_v6_[proxy_index].get();
+            }
+        }
+
+        template <typename AddrT>
+        void append_dns_udp_listener_ports_locked(std::vector<uint16_t>& ports) const
+        {
+            const auto append = [&ports](const socks5_dns_udp_relay<AddrT>* relay)
+            {
+                if (relay)
+                {
+                    const auto port = relay->listener_port();
+                    if (port != 0)
+                        ports.push_back(port);
+                }
+            };
+
+            if constexpr (std::is_same_v<AddrT, net::ip_address_v4>)
+            {
+                for (const auto& relay : dns_proxy_relays_v4_)
+                    append(relay.get());
+            }
+            else
+            {
+                for (const auto& relay : dns_proxy_relays_v6_)
+                    append(relay.get());
+            }
         }
 
         template <typename AddrT>
@@ -2067,8 +2109,10 @@ namespace proxy
 
             dns_mode_ = settings.mode;
             dns_proxy_id_.reset();
+            dns_server_spec_.reset();
             dns_server_override_v4_.reset();
             dns_server_override_v6_.reset();
+            dns_config_rejected_ = false;
 
             if (settings.mode == dns_routing_mode::direct)
             {
@@ -2080,6 +2124,7 @@ namespace proxy
             // whole configuration is valid.
             const auto reject = [this](const std::string& reason)
             {
+                dns_config_rejected_ = true;
                 NETLIB_LOG(log_level::error,
                     "DNS routing: Proxy mode configuration rejected: {} All DNS queries will be blocked "
                     "instead of being sent directly.", reason);
@@ -2102,25 +2147,37 @@ namespace proxy
 
             if (!settings.server_override.empty())
             {
-                const auto parsed = parse_dns_server_override(settings.server_override);
-                if (!parsed)
+                const auto spec = parse_dns_server_spec(settings.server_override);
+                if (!spec)
                 {
                     return reject("the DNS server override '" + settings.server_override +
-                        "' is not an IPv4 or IPv6 literal with an optional port.");
+                        "' is neither a valid IPv4/IPv6 literal nor a DoH HTTPS URL.");
                 }
 
-                if (std::holds_alternative<net::ip_endpoint<net::ip_address_v4>>(*parsed))
+                if (spec->type == dns_server_type::plain)
                 {
-                    if (!family_supports_ipv4(families))
-                        return reject("the DNS server override is IPv4 but the selected proxy does not accept IPv4 destinations.");
-                    dns_server_override_v4_ = std::get<net::ip_endpoint<net::ip_address_v4>>(*parsed);
+                    const auto parsed = parse_dns_server_override(settings.server_override);
+                    if (!parsed)
+                    {
+                        return reject("the DNS server override '" + settings.server_override +
+                            "' is not an IPv4 or IPv6 literal with an optional port.");
+                    }
+
+                    if (std::holds_alternative<net::ip_endpoint<net::ip_address_v4>>(*parsed))
+                    {
+                        if (!family_supports_ipv4(families))
+                            return reject("the DNS server override is IPv4 but the selected proxy does not accept IPv4 destinations.");
+                        dns_server_override_v4_ = std::get<net::ip_endpoint<net::ip_address_v4>>(*parsed);
+                    }
+                    else
+                    {
+                        if (!family_supports_ipv6(families))
+                            return reject("the DNS server override is IPv6 but the selected proxy does not accept IPv6 destinations.");
+                        dns_server_override_v6_ = std::get<net::ip_endpoint<net::ip_address_v6>>(*parsed);
+                    }
                 }
-                else
-                {
-                    if (!family_supports_ipv6(families))
-                        return reject("the DNS server override is IPv6 but the selected proxy does not accept IPv6 destinations.");
-                    dns_server_override_v6_ = std::get<net::ip_endpoint<net::ip_address_v6>>(*parsed);
-                }
+
+                dns_server_spec_ = *spec;
             }
 
             dns_proxy_id_ = proxy_id;
@@ -2128,11 +2185,13 @@ namespace proxy
             const auto upstream = proxy_id < proxy_upstreams_.size()
                 ? proxy_upstreams_[proxy_id].to_string()
                 : std::string{ "unknown" };
-            const auto override_text = dns_server_override_v4_
-                ? dns_server_override_v4_->to_string()
-                : dns_server_override_v6_
-                    ? "[" + dns_server_override_v6_->ip_to_string() + "]:" + dns_server_override_v6_->port_to_string()
-                    : std::string{ "none (original destinations are kept)" };
+            const auto override_text = dns_server_spec_ && dns_server_spec_->type == dns_server_type::doh
+                ? "DoH " + dns_server_spec_->raw
+                : dns_server_override_v4_
+                    ? dns_server_override_v4_->to_string()
+                    : dns_server_override_v6_
+                        ? "[" + dns_server_override_v6_->ip_to_string() + "]:" + dns_server_override_v6_->port_to_string()
+                        : std::string{ "none (original destinations are kept)" };
 
             NETLIB_LOG(log_level::info,
                 "DNS routing: Proxy via SOCKS5 proxy #{} ({}); server override: {}.",
@@ -2545,14 +2604,46 @@ namespace proxy
          * @param port The UDP port number to check.
          * @return True if the port number is used by any proxy server, false otherwise.
          */
+        template <owner_transport Transport, owner_family Family>
+        std::optional<size_t> proxy_index_for_listener_port(const uint16_t listener_port)
+        {
+            std::shared_lock lock(lock_);
+
+            const auto find_in = [listener_port](const auto& servers) -> std::optional<size_t>
+            {
+                for (size_t id = 0; id < servers.size(); ++id)
+                {
+                    const auto& pair = servers[id];
+                    if constexpr (Transport == owner_transport::tcp)
+                    {
+                        if (pair.first && pair.first->proxy_port() == listener_port)
+                            return id;
+                    }
+                    else
+                    {
+                        if (pair.second && pair.second->proxy_port() == listener_port)
+                            return id;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            if constexpr (Family == owner_family::ipv4)
+                return find_in(proxy_servers_);
+            else
+                return find_in(proxy_servers_v6_);
+        }
+
         bool is_udp_proxy_port(const uint16_t port)
         {
             // Locks the proxy servers list for reading.
             std::shared_lock lock(lock_);
 
-            // Checks each proxy server, and the DNS relay, to see if the given port number is
+            // Checks each proxy server, and the DNS relays, to see if the given port number is
             // being used. Returns true if any of them is using the port, false otherwise.
-            if (dns_udp_relay_v4_ && dns_udp_relay_v4_->listener_port() == port)
+            std::vector<uint16_t> dns_ports;
+            append_dns_udp_listener_ports_locked<net::ip_address_v4>(dns_ports);
+            if (std::ranges::find(dns_ports, port) != dns_ports.end())
                 return true;
 
             return std::ranges::any_of(std::as_const(proxy_servers_), [port](auto& proxy)
@@ -2581,13 +2672,15 @@ namespace proxy
 
         /**
          * IPv6 counterpart of is_udp_proxy_port(): checks the IPv6 UDP proxy listeners and the
-         * IPv6 DNS relay.
+         * IPv6 DNS relays.
          */
         bool is_udp_proxy_port_v6(const uint16_t port)
         {
             std::shared_lock lock(lock_);
 
-            if (dns_udp_relay_v6_ && dns_udp_relay_v6_->listener_port() == port)
+            std::vector<uint16_t> dns_ports;
+            append_dns_udp_listener_ports_locked<net::ip_address_v6>(dns_ports);
+            if (std::ranges::find(dns_ports, port) != dns_ports.end())
                 return true;
 
             return std::ranges::any_of(std::as_const(proxy_servers_v6_), [port](auto& proxy)
@@ -2599,35 +2692,35 @@ namespace proxy
         }
 
         // ---------------------------------------------------------------------------------
-        // Global DNS policy (see set_dns_routing() and dns_routing_policy.h)
+        // Per-route DNS policy (see set_dns_routing() and dns_routing_policy.h)
         // ---------------------------------------------------------------------------------
 
         /**
-         * @brief Local listener port of the DNS proxy for @p Transport and family @p AddrT.
-         *        The caller holds lock_.
+         * @brief Local listener port of the DNS relay for @p Transport, family @p AddrT, and
+         *        the matched proxy rule index @p proxy_index. The caller holds lock_.
          */
         template <typename AddrT, dns_transport Transport>
-        std::optional<uint16_t> dns_listener_port_locked() const
+        std::optional<uint16_t> dns_listener_port_locked(const size_t proxy_index) const
         {
-            if (!dns_proxy_id_)
+            if (dns_mode_ != dns_routing_mode::proxy)
                 return std::nullopt;
 
             if constexpr (Transport == dns_transport::udp)
             {
-                // UDP DNS goes through the DNS relay's shared association, not the proxy's
+                // UDP DNS goes through the matched proxy's shared DNS relay, not the proxy's
                 // per-source-port UDP listener.
-                const auto& relay = dns_udp_relay_for<AddrT>();
-                return relay && !dns_udp_relays_stopping_
-                    ? std::optional<uint16_t>{ relay->listener_port() }
-                    : std::nullopt;
+                if (dns_udp_relays_stopping_)
+                    return std::nullopt;
+                const auto* const relay = dns_udp_relay_for_route_locked<AddrT>(proxy_index);
+                return relay ? std::optional<uint16_t>{ relay->listener_port() } : std::nullopt;
             }
             else
             {
-                const auto listener = [id = *dns_proxy_id_](const auto& servers) -> std::optional<uint16_t>
+                const auto listener = [proxy_index](const auto& servers) -> std::optional<uint16_t>
                 {
-                    if (id >= servers.size() || !servers[id].first)
+                    if (proxy_index >= servers.size() || !servers[proxy_index].first)
                         return std::nullopt;
-                    return servers[id].first->proxy_port();
+                    return servers[proxy_index].first->proxy_port();
                 };
 
                 if constexpr (std::is_same_v<AddrT, net::ip_address_v4>)
@@ -2844,8 +2937,8 @@ namespace proxy
          *        configured SOCKS5 server in Proxy mode, and never while lock_ is held.
          */
         template <typename AddrT, dns_transport Transport, typename SenderLookup>
-        dns_route<AddrT> decide_dns(const AddrT& destination, const uint16_t destination_port, const bool postponed,
-            SenderLookup&& sender_lookup)
+        dns_route<AddrT> decide_dns(const size_t route_proxy_index, const AddrT& destination,
+            const uint16_t destination_port, const bool postponed, SenderLookup&& sender_lookup)
         {
             if (destination_port != dns_port)
                 return {};
@@ -2855,6 +2948,7 @@ namespace proxy
             dns_proxy_target target;
             bool destination_matches_upstream = false;
             bool relays_stopping = false;
+            bool rejected = false;
             std::optional<net::ip_endpoint<AddrT>> server_override;
             {
                 std::shared_lock lock(lock_);
@@ -2862,24 +2956,44 @@ namespace proxy
                 if (dns_mode_ == dns_routing_mode::direct)
                     return { decide_dns_route(dns_mode_, destination_port, dns_upstream_guard::apply_policy, {}), std::nullopt };
 
-                target.selected = dns_proxy_id_.has_value() && *dns_proxy_id_ < proxy_protocols_.size();
-                if (target.selected)
+                if (dns_config_rejected_)
                 {
-                    const auto id = *dns_proxy_id_;
-                    target.transport_supported = Transport == dns_transport::tcp
-                        ? protocol_supports_tcp(proxy_protocols_[id])
-                        : protocol_supports_udp(proxy_protocols_[id]);
-                    target.family_supported = id >= proxy_address_families_.size() ||
-                        (v4 ? family_supports_ipv4(proxy_address_families_[id]) : family_supports_ipv6(proxy_address_families_[id]));
-                    target.listener_port = dns_listener_port_locked<AddrT, Transport>();
+                    rejected = true;
                 }
+                else
+                {
+                    const bool doh = dns_server_spec_ && dns_server_spec_->type == dns_server_type::doh;
+                    // DNS over TCP for a DoH server is not adapted here: it keeps ordinary routing.
+                    if constexpr (Transport == dns_transport::tcp)
+                    {
+                        if (doh)
+                            return {};
+                    }
 
-                relays_stopping = dns_udp_relays_stopping_;
-                target.override_configured = dns_server_override_v4_.has_value() || dns_server_override_v6_.has_value();
-                target.override_family_matches = dns_server_override_for<AddrT>().has_value();
-                server_override = dns_server_override_for<AddrT>();
-                destination_matches_upstream = is_upstream_destination_locked<AddrT, Transport>(destination, destination_port);
+                    target.selected = route_proxy_index < proxy_protocols_.size();
+                    if (target.selected)
+                    {
+                        target.transport_supported = Transport == dns_transport::tcp
+                            ? protocol_supports_tcp(proxy_protocols_[route_proxy_index])
+                            : protocol_supports_udp(proxy_protocols_[route_proxy_index]);
+                        target.family_supported = route_proxy_index >= proxy_address_families_.size() ||
+                            (v4 ? family_supports_ipv4(proxy_address_families_[route_proxy_index])
+                                : family_supports_ipv6(proxy_address_families_[route_proxy_index]));
+                        target.listener_port = dns_listener_port_locked<AddrT, Transport>(route_proxy_index);
+                    }
+
+                    relays_stopping = dns_udp_relays_stopping_;
+                    target.override_configured = !doh && (dns_server_override_v4_.has_value() || dns_server_override_v6_.has_value());
+                    target.override_family_matches = !doh && dns_server_override_for<AddrT>().has_value();
+                    server_override = doh ? std::nullopt : dns_server_override_for<AddrT>();
+                    destination_matches_upstream = is_upstream_destination_locked<AddrT, Transport>(destination, destination_port);
+                }
             }
+
+            // A rejected Proxy configuration fails closed: no proxy is selected, so the DNS policy
+            // blocks the packet instead of passing it to the original server.
+            if (rejected)
+                return { decide_dns_route(dns_routing_mode::proxy, destination_port, dns_upstream_guard::apply_policy, {}), std::nullopt };
 
             // Only a packet that can be ProxiFyre's own needs the sender check; for UDP that
             // requires a SOCKS5 server to have returned a relay on port 53.
@@ -3096,7 +3210,8 @@ namespace proxy
          */
         template <typename AddrT>
         std::unique_ptr<socks5_dns_udp_relay<AddrT>> make_dns_udp_relay(const net::ip_endpoint<AddrT>& upstream,
-            const proxy_session_settings& settings, const std::optional<net::ip_endpoint<AddrT>>& server_override)
+            const proxy_session_settings& settings, const std::optional<net::ip_endpoint<AddrT>>& server_override,
+            std::shared_ptr<dns_cache> cache = nullptr, std::shared_ptr<doh_client> doh = nullptr)
         {
             try
             {
@@ -3114,7 +3229,7 @@ namespace proxy
                     {
                         note_udp_relay_endpoint(relay_endpoint.port);
                     },
-                    log_level_, log_stream_);
+                    log_level_, log_stream_, std::move(cache), std::move(doh));
 
                 if (relay->start())
                     return relay;
@@ -3132,54 +3247,91 @@ namespace proxy
         }
 
         /**
-         * @brief Starts the DNS proxy's UDP relays (one shared SOCKS5 UDP association per address
-         *        family) in Proxy mode, for the families the selected proxy carries over UDP. The
-         *        IPv6 relay mirrors the proxy's IPv6 UDP listener and runs only while it does.
-         *        Called from start() under lifecycle_mutex_, before the driver filters are
-         *        installed, so the filter plan uses the relays' listener ports. A relay that cannot
-         *        be started leaves UDP DNS of its family blocked, never direct.
+         * @brief Starts per-proxy DNS UDP relays in Proxy mode, with a shared in-memory DNS cache
+         *        and optional per-proxy DoH client when server_override is an HTTPS DoH URL.
          */
+        /// One proxy's inputs for creating its DNS relays.
+        struct dns_proxy_relay_input
+        {
+            net::ip_endpoint<net::ip_address_v4> upstream{};
+            proxy_session_settings settings;
+            bool ipv4{ false };
+            bool ipv6{ false };
+        };
+
         void start_dns_udp_relays()
         {
             // A stop() that did not finish (for example stop_filter() threw) must leave neither
             // stopped relays registered nor UDP DNS silently blocked after this start.
             release_dns_udp_relays();
 
-            std::optional<net::ip_endpoint<net::ip_address_v4>> upstream;
-            proxy_session_settings settings;
+            std::optional<dns_server_spec> server_spec;
             std::optional<net::ip_endpoint<net::ip_address_v4>> override_v4;
             std::optional<net::ip_endpoint<net::ip_address_v6>> override_v6;
-            bool ipv4 = false;
-            bool ipv6 = false;
+            std::vector<dns_proxy_relay_input> proxy_inputs;
             {
                 std::shared_lock lock(lock_);
-                if (dns_mode_ != dns_routing_mode::proxy || !dns_proxy_id_)
+                if (dns_mode_ != dns_routing_mode::proxy || dns_config_rejected_)
                     return;
 
-                const auto id = *dns_proxy_id_;
-                if (id >= proxy_upstreams_.size() || id >= proxy_session_settings_.size() ||
-                    id >= proxy_protocols_.size() || !protocol_supports_udp(proxy_protocols_[id]))
-                    return;
-
-                upstream = proxy_upstreams_[id];
-                settings = proxy_session_settings_[id];
+                server_spec = dns_server_spec_;
                 override_v4 = dns_server_override_v4_;
                 override_v6 = dns_server_override_v6_;
-                const auto families = id < proxy_address_families_.size()
-                    ? proxy_address_families_[id]
-                    : supported_address_families::all;
-                ipv4 = family_supports_ipv4(families);
-                ipv6 = family_supports_ipv6(families) && id < proxy_servers_v6_.size() && proxy_servers_v6_[id].second;
+                const bool doh_spec = server_spec && server_spec->type == dns_server_type::doh;
+                const bool has_plain_override = !doh_spec && (override_v4.has_value() || override_v6.has_value());
+
+                proxy_inputs.resize(proxy_servers_.size());
+                for (size_t id = 0; id < proxy_servers_.size(); ++id)
+                {
+                    auto& input = proxy_inputs[id];
+                    if (id >= proxy_upstreams_.size() || id >= proxy_session_settings_.size() ||
+                        id >= proxy_protocols_.size() || !protocol_supports_udp(proxy_protocols_[id]))
+                        continue;
+
+                    input.upstream = proxy_upstreams_[id];
+                    input.settings = proxy_session_settings_[id];
+                    const auto families = id < proxy_address_families_.size()
+                        ? proxy_address_families_[id]
+                        : supported_address_families::all;
+                    input.ipv4 = family_supports_ipv4(families) && proxy_servers_[id].second != nullptr &&
+                        (!has_plain_override || override_v4.has_value());
+                    input.ipv6 = family_supports_ipv6(families) && id < proxy_servers_v6_.size() &&
+                        proxy_servers_v6_[id].second != nullptr && (!has_plain_override || override_v6.has_value());
+                }
             }
 
-            auto relay_v4 = ipv4 ? make_dns_udp_relay<net::ip_address_v4>(*upstream, settings, override_v4) : nullptr;
-            auto relay_v6 = ipv6
-                ? make_dns_udp_relay<net::ip_address_v6>(ipv4_mapped(*upstream), settings, override_v6)
-                : nullptr;
+            const bool doh_spec = server_spec && server_spec->type == dns_server_type::doh;
+            auto cache = std::make_shared<dns_cache>();
+
+            std::vector<std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v4>>> relays_v4(proxy_inputs.size());
+            std::vector<std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v6>>> relays_v6(proxy_inputs.size());
+            for (size_t id = 0; id < proxy_inputs.size(); ++id)
+            {
+                const auto& input = proxy_inputs[id];
+                std::shared_ptr<doh_client> proxy_doh;
+                if (doh_spec)
+                {
+                    proxy_doh = std::make_shared<doh_client>(input.upstream, input.settings.credentials,
+                        input.settings.upstream_options, *server_spec);
+                }
+
+                if (input.ipv4)
+                    relays_v4[id] = make_dns_udp_relay<net::ip_address_v4>(input.upstream, input.settings,
+                        doh_spec ? std::nullopt : override_v4, cache, proxy_doh);
+                if (input.ipv6)
+                    relays_v6[id] = make_dns_udp_relay<net::ip_address_v6>(ipv4_mapped(input.upstream), input.settings,
+                        doh_spec ? std::nullopt : override_v6, cache, proxy_doh);
+            }
+
+            if (doh_spec)
+            {
+                NETLIB_LOG(log_level::info, "DNS routing: enabled DoH client ({}) with shared DNS cache.", server_spec->raw);
+            }
 
             std::unique_lock lock(lock_);
-            dns_udp_relay_v4_ = std::move(relay_v4);
-            dns_udp_relay_v6_ = std::move(relay_v6);
+            dns_cache_ = std::move(cache);
+            dns_proxy_relays_v4_ = std::move(relays_v4);
+            dns_proxy_relays_v6_ = std::move(relays_v6);
         }
 
         /**
@@ -3191,19 +3343,23 @@ namespace proxy
          */
         void stop_dns_udp_relays()
         {
-            socks5_dns_udp_relay<net::ip_address_v4>* relay_v4;
-            socks5_dns_udp_relay<net::ip_address_v6>* relay_v6;
+            std::vector<socks5_dns_udp_relay<net::ip_address_v4>*> relays_v4;
+            std::vector<socks5_dns_udp_relay<net::ip_address_v6>*> relays_v6;
             {
                 std::unique_lock lock(lock_);
                 dns_udp_relays_stopping_ = true;
-                relay_v4 = dns_udp_relay_v4_.get();
-                relay_v6 = dns_udp_relay_v6_.get();
+                for (const auto& relay : dns_proxy_relays_v4_)
+                    if (relay)
+                        relays_v4.push_back(relay.get());
+                for (const auto& relay : dns_proxy_relays_v6_)
+                    if (relay)
+                        relays_v6.push_back(relay.get());
             }
 
-            if (relay_v4)
-                relay_v4->stop();
-            if (relay_v6)
-                relay_v6->stop();
+            for (auto* const relay : relays_v4)
+                relay->stop();
+            for (auto* const relay : relays_v6)
+                relay->stop();
         }
 
         /**
@@ -3213,12 +3369,12 @@ namespace proxy
          */
         void release_dns_udp_relays()
         {
-            std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v4>> released_v4;
-            std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v6>> released_v6;
+            std::vector<std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v4>>> released_v4;
+            std::vector<std::unique_ptr<socks5_dns_udp_relay<net::ip_address_v6>>> released_v6;
             {
                 std::unique_lock lock(lock_);
-                released_v4 = std::move(dns_udp_relay_v4_);
-                released_v6 = std::move(dns_udp_relay_v6_);
+                released_v4 = std::move(dns_proxy_relays_v4_);
+                released_v6 = std::move(dns_proxy_relays_v6_);
                 dns_udp_relays_stopping_ = false;
             }
         }
@@ -3325,19 +3481,48 @@ namespace proxy
         bool install_dns_filters()
         {
             dns_routing_mode mode;
-            dns_listener_ports listeners;
+            std::vector<uint16_t> tcp4_ports, udp4_ports, tcp6_ports, udp6_ports;
             {
                 std::shared_lock lock(lock_);
                 mode = dns_mode_;
-                listeners.tcp4 = dns_listener_port_locked<net::ip_address_v4, dns_transport::tcp>();
-                listeners.udp4 = dns_listener_port_locked<net::ip_address_v4, dns_transport::udp>();
-                listeners.tcp6 = dns_listener_port_locked<net::ip_address_v6, dns_transport::tcp>();
-                listeners.udp6 = dns_listener_port_locked<net::ip_address_v6, dns_transport::udp>();
+                if (mode == dns_routing_mode::proxy)
+                {
+                    append_dns_udp_listener_ports_locked<net::ip_address_v4>(udp4_ports);
+                    append_dns_udp_listener_ports_locked<net::ip_address_v6>(udp6_ports);
+                    const auto append_tcp = [](const auto& servers, std::vector<uint16_t>& ports)
+                    {
+                        for (const auto& proxy : servers)
+                        {
+                            if (proxy.first && proxy.first->proxy_port() != 0)
+                                ports.push_back(proxy.first->proxy_port());
+                        }
+                    };
+                    append_tcp(proxy_servers_, tcp4_ports);
+                    append_tcp(proxy_servers_v6_, tcp6_ports);
+                }
             }
 
             remove_dns_filters();
 
-            for (const auto& spec : plan_dns_filters(mode, listeners))
+            auto plan = plan_dns_filters(mode, {});
+            if (mode == dns_routing_mode::proxy)
+            {
+                const auto append_listeners = [&plan](const dns_family family, const dns_transport transport,
+                    const std::vector<uint16_t>& ports)
+                {
+                    for (const auto port : ports)
+                    {
+                        if (port != 0)
+                            plan.push_back({ family, transport, std::nullopt, port });
+                    }
+                };
+                append_listeners(dns_family::ipv4, dns_transport::tcp, tcp4_ports);
+                append_listeners(dns_family::ipv4, dns_transport::udp, udp4_ports);
+                append_listeners(dns_family::ipv6, dns_transport::tcp, tcp6_ports);
+                append_listeners(dns_family::ipv6, dns_transport::udp, udp6_ports);
+            }
+
+            for (const auto& spec : plan)
             {
                 const auto protocol = static_cast<uint8_t>(spec.transport == dns_transport::tcp ? IPPROTO_TCP : IPPROTO_UDP);
                 const auto add = [this, &spec, protocol](auto filter) -> bool
@@ -3432,32 +3617,6 @@ namespace proxy
                 return packet_filter::packet_action{ packet_filter::packet_action::action_type::drop };
             }
 
-            // Conventional DNS (destination port 53) follows the global DNS policy, before and
-            // independently of process attribution and application rules: Direct passes it,
-            // Proxy redirects it to the DNS proxy or drops it. Later fragments are not classified.
-            if (has_ports)
-            {
-                if (auto dns = decide_dns<net::ip_address_v4, dns_transport::udp>(
-                        net::ip_address_v4{ ip_header->ip_dst }, ntohs(udp_header->th_dport), postponed,
-                        [&](const bool refresh)
-                        {
-                            const net::ip_endpoint<net::ip_address_v4> sender{ ip_header->ip_src, ntohs(udp_header->th_sport) };
-                            return sender_is_proxifyre(refresh
-                                ? process_lookup_v4_.lookup_process_for_udp<true>(sender)
-                                : process_lookup_v4_.lookup_process_for_udp<false>(sender));
-                        });
-                    dns.decision.action != dns_route_action::not_dns)
-                {
-                    if (dns.decision.action == dns_route_action::defer)
-                        return std::nullopt;
-
-                    dns.decision = apply_fragmentation(dns.decision, fragment == ipv4_fragment::first);
-                    return handle_dns_udp<net::ip_address_v4>(buffer, dns, net::ip_address_v4{ ip_header->ip_dst },
-                        ntohs(udp_header->th_sport), ntohs(udp_header->th_dport),
-                        reinterpret_cast<const uint8_t*>(udp_header + 1), captured_udp_payload_size(buffer, udp_header));
-                }
-            }
-
             auto process = process_lookup_v4_.
                 lookup_process_for_udp<false>(net::ip_endpoint<net::ip_address_v4>{
                 ip_header->ip_src, ntohs(udp_header->th_sport)
@@ -3482,6 +3641,29 @@ namespace proxy
             const auto proxy_lookup = route_owner<owner_transport::udp, owner_family::ipv4>(*process,
                 [&] { return get_proxy_port<owner_transport::udp, owner_family::ipv4>(process); },
                 [this] { return inheritance_epoch(); });
+
+            // Conventional DNS (destination port 53) is evaluated only for processes matched by a
+            // proxy rule. Directly routed or excluded processes keep their original DNS servers.
+            if (proxy_lookup.action == proxy_port_action::proxy &&
+                has_ports && ntohs(udp_header->th_dport) == dns_port &&
+                process && process->id != ::GetCurrentProcessId())
+            {
+                const auto route_proxy_index = proxy_index_for_listener_port<owner_transport::udp, owner_family::ipv4>(
+                    proxy_lookup.port).value_or(static_cast<size_t>(-1));
+                if (auto dns = decide_dns<net::ip_address_v4, dns_transport::udp>(route_proxy_index,
+                        net::ip_address_v4{ ip_header->ip_dst }, ntohs(udp_header->th_dport), postponed,
+                        [&](const bool) { return sender_is_proxifyre(process); });
+                    dns.decision.action != dns_route_action::not_dns)
+                {
+                    if (dns.decision.action == dns_route_action::defer)
+                        return std::nullopt;
+
+                    dns.decision = apply_fragmentation(dns.decision, fragment == ipv4_fragment::first);
+                    return handle_dns_udp<net::ip_address_v4>(buffer, dns, net::ip_address_v4{ ip_header->ip_dst },
+                        ntohs(udp_header->th_sport), ntohs(udp_header->th_dport),
+                        reinterpret_cast<const uint8_t*>(udp_header + 1), captured_udp_payload_size(buffer, udp_header));
+                }
+            }
 
             if (proxy_lookup.action == proxy_port_action::proxy)
             {
@@ -3573,32 +3755,6 @@ namespace proxy
                 return handle_tcp_listener_segment(buffer, tcp_redirect_->process_server_to_client_segment(buffer));
             }
 
-            // Conventional DNS over TCP follows the global DNS policy. In Direct mode TCP/53 is
-            // now unconditionally direct (previously it was routed like any other TCP traffic of
-            // the owning process). Later fragments are not classified.
-            if (has_ports)
-            {
-                if (auto dns = decide_dns<net::ip_address_v4, dns_transport::tcp>(
-                        net::ip_address_v4{ ip_header->ip_dst }, ntohs(tcp_header->th_dport), postponed,
-                        [&](const bool refresh)
-                        {
-                            const net::ip_session<net::ip_address_v4> session{ ip_header->ip_src, ip_header->ip_dst,
-                                ntohs(tcp_header->th_sport), ntohs(tcp_header->th_dport) };
-                            return sender_is_proxifyre(refresh
-                                ? process_lookup_v4_.lookup_process_for_tcp<true>(session)
-                                : process_lookup_v4_.lookup_process_for_tcp<false>(session));
-                        });
-                    dns.decision.action != dns_route_action::not_dns)
-                {
-                    if (dns.decision.action == dns_route_action::defer)
-                        return std::nullopt;
-
-                    dns.decision = apply_fragmentation(dns.decision, fragment == ipv4_fragment::first);
-                    return handle_dns_tcp<net::ip_address_v4>(buffer, dns, net::ip_address_v4{ ip_header->ip_dst },
-                        ntohs(tcp_header->th_sport), ntohs(tcp_header->th_dport), tcp_header->th_flags);
-                }
-            }
-
             auto process = process_lookup_v4_.
                 lookup_process_for_tcp<false>(net::ip_session<net::ip_address_v4>{
                 ip_header->ip_src, ip_header->ip_dst, ntohs(tcp_header->th_sport),
@@ -3625,6 +3781,28 @@ namespace proxy
             const auto proxy_lookup = route_owner<owner_transport::tcp, owner_family::ipv4>(*process,
                 [&] { return get_proxy_port<owner_transport::tcp, owner_family::ipv4>(process); },
                 [this] { return inheritance_epoch(); });
+
+            // Conventional DNS over TCP is evaluated only for processes matched by a proxy rule.
+            // Directly routed or excluded processes keep their original DNS servers.
+            if (proxy_lookup.action == proxy_port_action::proxy &&
+                has_ports && ntohs(tcp_header->th_dport) == dns_port &&
+                process && process->id != ::GetCurrentProcessId())
+            {
+                const auto route_proxy_index = proxy_index_for_listener_port<owner_transport::tcp, owner_family::ipv4>(
+                    proxy_lookup.port).value_or(static_cast<size_t>(-1));
+                if (auto dns = decide_dns<net::ip_address_v4, dns_transport::tcp>(route_proxy_index,
+                        net::ip_address_v4{ ip_header->ip_dst }, ntohs(tcp_header->th_dport), postponed,
+                        [&](const bool) { return sender_is_proxifyre(process); });
+                    dns.decision.action != dns_route_action::not_dns)
+                {
+                    if (dns.decision.action == dns_route_action::defer)
+                        return std::nullopt;
+
+                    dns.decision = apply_fragmentation(dns.decision, fragment == ipv4_fragment::first);
+                    return handle_dns_tcp<net::ip_address_v4>(buffer, dns, net::ip_address_v4{ ip_header->ip_dst },
+                        ntohs(tcp_header->th_sport), ntohs(tcp_header->th_dport), tcp_header->th_flags);
+                }
+            }
 
             if (proxy_lookup.action == proxy_port_action::proxy)
             {
@@ -3809,25 +3987,6 @@ namespace proxy
                 return packet_filter::packet_action{ packet_filter::packet_action::action_type::drop };
             }
 
-            // Conventional DNS follows the global DNS policy (mirrors the IPv4 path).
-            if (const auto dns = decide_dns<net::ip_address_v6, dns_transport::udp>(
-                    net::ip_address_v6{ ip_header->ip6_dst }, ntohs(udp_header->th_dport), postponed,
-                    [&](const bool refresh)
-                    {
-                        const net::ip_endpoint<net::ip_address_v6> sender{ ip_header->ip6_src, ntohs(udp_header->th_sport) };
-                        return sender_is_proxifyre(refresh
-                            ? process_lookup_v6_.lookup_process_for_udp<true>(sender)
-                            : process_lookup_v6_.lookup_process_for_udp<false>(sender));
-                    });
-                dns.decision.action != dns_route_action::not_dns)
-            {
-                if (dns.decision.action == dns_route_action::defer)
-                    return std::nullopt;
-                return handle_dns_udp<net::ip_address_v6>(buffer, dns, net::ip_address_v6{ ip_header->ip6_dst },
-                    ntohs(udp_header->th_sport), ntohs(udp_header->th_dport),
-                    reinterpret_cast<const uint8_t*>(udp_header + 1), captured_udp_payload_size(buffer, udp_header));
-            }
-
             auto process = process_lookup_v6_.
                 lookup_process_for_udp<false>(net::ip_endpoint<net::ip_address_v6>{
                 ip_header->ip6_src, ntohs(udp_header->th_sport)
@@ -3852,6 +4011,26 @@ namespace proxy
             const auto proxy_lookup = route_owner<owner_transport::udp, owner_family::ipv6>(*process,
                 [&] { return get_proxy_port<owner_transport::udp, owner_family::ipv6>(process); },
                 [this] { return inheritance_epoch(); });
+
+            // Conventional DNS is evaluated only for processes matched by a proxy rule (mirrors IPv4).
+            if (proxy_lookup.action == proxy_port_action::proxy &&
+                ntohs(udp_header->th_dport) == dns_port &&
+                process && process->id != ::GetCurrentProcessId())
+            {
+                const auto route_proxy_index = proxy_index_for_listener_port<owner_transport::udp, owner_family::ipv6>(
+                    proxy_lookup.port).value_or(static_cast<size_t>(-1));
+                if (const auto dns = decide_dns<net::ip_address_v6, dns_transport::udp>(route_proxy_index,
+                        net::ip_address_v6{ ip_header->ip6_dst }, ntohs(udp_header->th_dport), postponed,
+                        [&](const bool) { return sender_is_proxifyre(process); });
+                    dns.decision.action != dns_route_action::not_dns)
+                {
+                    if (dns.decision.action == dns_route_action::defer)
+                        return std::nullopt;
+                    return handle_dns_udp<net::ip_address_v6>(buffer, dns, net::ip_address_v6{ ip_header->ip6_dst },
+                        ntohs(udp_header->th_sport), ntohs(udp_header->th_dport),
+                        reinterpret_cast<const uint8_t*>(udp_header + 1), captured_udp_payload_size(buffer, udp_header));
+                }
+            }
 
             if (proxy_lookup.action == proxy_port_action::proxy)
             {
@@ -3927,25 +4106,6 @@ namespace proxy
                 return handle_tcp_listener_segment(buffer, tcp_redirect_v6_->process_server_to_client_segment(buffer));
             }
 
-            // Conventional DNS over TCP follows the global DNS policy (mirrors the IPv4 path).
-            if (const auto dns = decide_dns<net::ip_address_v6, dns_transport::tcp>(
-                    net::ip_address_v6{ ip_header->ip6_dst }, ntohs(tcp_header->th_dport), postponed,
-                    [&](const bool refresh)
-                    {
-                        const net::ip_session<net::ip_address_v6> session{ ip_header->ip6_src, ip_header->ip6_dst,
-                            ntohs(tcp_header->th_sport), ntohs(tcp_header->th_dport) };
-                        return sender_is_proxifyre(refresh
-                            ? process_lookup_v6_.lookup_process_for_tcp<true>(session)
-                            : process_lookup_v6_.lookup_process_for_tcp<false>(session));
-                    });
-                dns.decision.action != dns_route_action::not_dns)
-            {
-                if (dns.decision.action == dns_route_action::defer)
-                    return std::nullopt;
-                return handle_dns_tcp<net::ip_address_v6>(buffer, dns, net::ip_address_v6{ ip_header->ip6_dst },
-                    ntohs(tcp_header->th_sport), ntohs(tcp_header->th_dport), tcp_header->th_flags);
-            }
-
             auto process = process_lookup_v6_.
                 lookup_process_for_tcp<false>(net::ip_session<net::ip_address_v6>{
                 ip_header->ip6_src, ip_header->ip6_dst, ntohs(tcp_header->th_sport),
@@ -3972,6 +4132,25 @@ namespace proxy
             const auto proxy_lookup = route_owner<owner_transport::tcp, owner_family::ipv6>(*process,
                 [&] { return get_proxy_port<owner_transport::tcp, owner_family::ipv6>(process); },
                 [this] { return inheritance_epoch(); });
+
+            // Conventional DNS over TCP is evaluated only for processes matched by a proxy rule (mirrors IPv4).
+            if (proxy_lookup.action == proxy_port_action::proxy &&
+                ntohs(tcp_header->th_dport) == dns_port &&
+                process && process->id != ::GetCurrentProcessId())
+            {
+                const auto route_proxy_index = proxy_index_for_listener_port<owner_transport::tcp, owner_family::ipv6>(
+                    proxy_lookup.port).value_or(static_cast<size_t>(-1));
+                if (const auto dns = decide_dns<net::ip_address_v6, dns_transport::tcp>(route_proxy_index,
+                        net::ip_address_v6{ ip_header->ip6_dst }, ntohs(tcp_header->th_dport), postponed,
+                        [&](const bool) { return sender_is_proxifyre(process); });
+                    dns.decision.action != dns_route_action::not_dns)
+                {
+                    if (dns.decision.action == dns_route_action::defer)
+                        return std::nullopt;
+                    return handle_dns_tcp<net::ip_address_v6>(buffer, dns, net::ip_address_v6{ ip_header->ip6_dst },
+                        ntohs(tcp_header->th_sport), ntohs(tcp_header->th_dport), tcp_header->th_flags);
+                }
+            }
 
             if (proxy_lookup.action == proxy_port_action::proxy)
             {
